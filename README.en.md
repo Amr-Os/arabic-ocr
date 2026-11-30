@@ -2,6 +2,8 @@
 
 **English** | [العربية](README.md)
 
+This is the English mirror of the primary Arabic README.
+
 [![ci](https://github.com/Amr-Os/arabic-ocr/actions/workflows/ci.yml/badge.svg)](https://github.com/Amr-Os/arabic-ocr/actions/workflows/ci.yml)
 
 A small Linux OCR tool that reads **Arabic first**, English second, and keeps

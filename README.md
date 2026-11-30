@@ -1,3 +1,10 @@
+<!--
+  README.md is the Arabic, right-to-left primary README.
+  Keep commands, paths, and inline code inside <code dir="ltr">…</code>, and
+  fenced blocks inside <div dir="ltr">…</div>, so GitHub keeps them LTR inside
+  the RTL layout. English mirror: README.en.md
+-->
+
 <div dir="rtl" lang="ar">
 
 # OCR عربي — محلي، خاص، والعربية أولاً
