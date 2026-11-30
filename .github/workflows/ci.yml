@@ -45,3 +45,4 @@ jobs:
           nix flake show --all-systems
           out=$(nix build .#ocr --no-link --print-out-paths)
           "$out/bin/ocr" --help >/dev/null
+          nix run . -- --help >/dev/null
