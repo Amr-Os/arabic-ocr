@@ -15,7 +15,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             python3 tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng \
-            poppler-utils imagemagick
+            poppler-utils imagemagick fonts-dejavu-core
 
       - name: Install
         run: ./install.sh --prefix "$HOME/.local" --no-nautilus --no-desktop
@@ -28,8 +28,9 @@ jobs:
       - name: Smoke test
         run: |
           export PATH="$HOME/.local/bin:$PATH"
-          convert -size 1000x240 xc:white -pointsize 56 \
-            -annotate +40+140 "Hello OCR 2026" /tmp/hello.png
+          convert -size 1000x240 xc:white \
+            -font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
+            -pointsize 56 -annotate +40+140 "Hello OCR 2026" /tmp/hello.png
           ocr --fast --no-clip /tmp/hello.png | tee /tmp/out.txt
           grep -qi "hello" /tmp/out.txt
           ocr --xal-status
