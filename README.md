@@ -1,32 +1,40 @@
-# Arabic OCR — local, private, Arabic-first
+<div dir="rtl" lang="ar">
+
+# OCR عربي — محلي، خاص، والعربية أولاً
+
+**العربية** | [English](README.en.md)
 
 [![ci](https://github.com/Amr-Os/arabic-ocr/actions/workflows/ci.yml/badge.svg)](https://github.com/Amr-Os/arabic-ocr/actions/workflows/ci.yml)
 
-A small Linux OCR tool that reads **Arabic first**, English second, and keeps
-everything on your machine. It handles images and PDFs, reproduces tables,
-runs from the terminal or the file manager, and can optionally open a
-correction GUI where you fix the text and build a training dataset.
+أداة OCR صغيرة لنظام لينكس تقرأ **العربية أولاً** ثم الإنجليزية، وتُبقي كل شيء
+على جهازك. تتعامل مع الصور وملفات PDF، وتُعيد إنتاج الجداول، وتعمل من الطرفية
+أو مدير الملفات، ويمكنها اختيارياً فتح واجهة تصحيح رسومية تُصلح فيها النص
+وتبني مجموعة بيانات تدريب.
 
-- **Local by default** — a vision model served by `llama.cpp`, with
-  `tesseract` as an instant fallback. No cloud, no API keys, no telemetry.
-- **Arabic-aware** — Arabic diacritics are stripped by default (`--tashkeel`
-  keeps them), Arabic letters are validated, and terminal output can be
-  reordered for LTR terminals without changing the saved text.
-- **PDF-native** — pages are rendered at 300 DPI, with page markers, page
-  ranges, split output, and an optional embedded-text fast path.
-- **Tables** — rows are reproduced one per line with `" | "` column
-  separators, so a schedule or invoice stays readable.
-- **Optional correction loop** — X-AnyLabeling opens with detected line boxes
-  and seeded text; what you save becomes ground truth for a line-level OCR
-  dataset.
+- **محلي افتراضياً** — نموذج رؤية يخدمه <code dir="ltr">llama.cpp</code>، مع <code dir="ltr">tesseract</code> كبديل
+  فوري. لا سحابة، لا مفاتيح API، ولا تتبّع للاستخدام.
+- **يراعي العربية** — يُزال التشكيل افتراضياً (<code dir="ltr">--tashkeel</code> يبقيه)، وتُدقّق
+  الحروف العربية، ويمكن إعادة ترتيب عرض الطرفية للطرفيات التي تعرض من اليسار
+  إلى اليمين دون تغيير النص المحفوظ.
+- **PDF بشكل أصلي** — تُصيَّر الصفحات بدقة 300 DPI، مع علامات الصفحات،
+  وتحديد نطاقات، وتقسيم المخرجات، ومسار سريع اختياري للنص المضمّن.
+- **الجداول** — يُعاد كل صف في سطر مستقل مع الفاصل <code dir="ltr">" | "</code> بين الأعمدة، فيبقى
+  الجدول الدراسي أو الفاتورة مقروءاً.
+- **حلقة تصحيح اختيارية** — يفتح X-AnyLabeling مع صناديق الأسطر المكتشفة
+  ونصٍّ أولي؛ وما تحفظه يصبح بيانات مرجعية لمجموعة بيانات OCR على مستوى
+  السطر.
 
-> The GUI is **not** installed by default. `ocr` is a small Python script and
-> works immediately with tesseract. Adding the GUI downloads about **483 MB**
-> (X-AnyLabeling + PP-OCRv5 line models) into an isolated venv.
+> الواجهة الرسومية **غير** مثبّتة افتراضياً. <code dir="ltr">ocr</code> سكربت Python صغير ويعمل
+> فوراً مع tesseract. إضافة الواجهة تنزّل نحو **483 ميغابايت**
+> (X-AnyLabeling + نماذج PP-OCRv5 للأسطر) داخل بيئة Python معزولة.
 
-## Quick start
+## البدء السريع
+
+> أدلة التثبيت التفصيلية في مجلد <code dir="ltr">docs/</code> مكتوبة بالإنجليزية حالياً.
 
 ### Arch Linux
+
+<div dir="ltr">
 
 ```bash
 sudo pacman -S --needed git python tesseract tesseract-data-ara \
@@ -37,10 +45,14 @@ cd arabic-ocr
 ocr --fast image.jpg         # works immediately, tesseract only
 ```
 
-See [docs/install-arch.md](docs/install-arch.md), including the AUR
-`PKGBUILD` in `packaging/aur/`.
+</div>
+
+راجع [docs/install-arch.md](docs/install-arch.md)، بما في ذلك ملف <code dir="ltr">PKGBUILD</code>
+الخاص بـ AUR في <code dir="ltr">packaging/aur/</code>.
 
 ### NixOS / Nix
+
+<div dir="ltr">
 
 ```bash
 # Run without installing (tesseract path works with no model setup)
@@ -50,10 +62,14 @@ nix run github:Amr-Os/arabic-ocr -- --fast image.jpg
 nix profile install github:Amr-Os/arabic-ocr
 ```
 
-See [docs/install-nixos.md](docs/install-nixos.md) for a
-`configuration.nix` snippet, models, and the optional GUI.
+</div>
 
-### Debian / Ubuntu / other Linux
+راجع [docs/install-nixos.md](docs/install-nixos.md) لمقتطف
+<code dir="ltr">configuration.nix</code> والنماذج والواجهة الاختيارية.
+
+### Debian / Ubuntu / توزيعات لينكس الأخرى
+
+<div dir="ltr">
 
 ```bash
 sudo apt install python3 tesseract-ocr tesseract-ocr-ara \
@@ -63,18 +79,22 @@ cd arabic-ocr
 ./install.sh
 ```
 
-`./install.sh --check` only checks dependencies and prints the right package
-command for your distro. Nothing is downloaded unless you ask for it.
+</div>
+
+<code dir="ltr">./install.sh --check</code> يفحص الاعتماديات فقط ويطبع أمر التثبيت المناسب
+لتوزيعتك. لا يُنزَّل أي شيء إلا إذا طلبت ذلك.
 
 ### Windows
 
-Use **WSL2** (Ubuntu) and follow the Debian steps. Native Windows is not
-supported; see [docs/windows.md](docs/windows.md).
+استخدم **WSL2** (Ubuntu) واتبع خطوات Debian. لا دعم أصلياً لنظام Windows؛
+راجع [docs/windows.md](docs/windows.md).
 
-## Add a stronger local model (recommended)
+## إضافة نموذج محلي أقوى (موصى به)
 
-Out of the box `ocr` uses tesseract. For hard Arabic, tables, and small
-digits, point it at a GGUF vision model running under `llama.cpp`:
+يعمل <code dir="ltr">ocr</code> افتراضياً عبر tesseract. للنصوص العربية الصعبة والجداول والأرقام
+الصغيرة، وجّهه إلى نموذج رؤية GGUF يعمل تحت <code dir="ltr">llama.cpp</code>:
+
+<div dir="ltr">
 
 ```bash
 # 1. Build/install llama.cpp with multimodal support so that
@@ -87,11 +107,15 @@ ocr --status
 ocr image.jpg
 ```
 
-Expected layout and model options: [docs/models.md](docs/models.md).
-No model is required for `--fast`, and a failed model call automatically falls
-back to tesseract unless you pass `--no-fallback`.
+</div>
 
-## Usage
+التخطيط المتوقع وخيارات النماذج: [docs/models.md](docs/models.md).
+لا حاجة إلى أي نموذج مع <code dir="ltr">--fast</code>، وإذا فشل استدعاء النموذج يعود تلقائياً إلى
+tesseract ما لم تمرّر <code dir="ltr">--no-fallback</code>.
+
+## الاستخدام
+
+<div dir="ltr">
 
 ```bash
 ocr image.jpg                     # print text, copy to clipboard on a TTY
@@ -106,31 +130,37 @@ ocr --no-clip image.jpg           # do not touch the clipboard
 ocr --raw image.jpg               # logical order, no terminal RTL shaping
 ```
 
-Useful details:
+</div>
 
-- Interactive runs copy the result to the clipboard (`wl-copy`, `xclip`, or
-  `xsel`). Pipes and `-o` files always keep logical order.
-- Arabic is shown in visual order only on stdout for LTR terminals; the file,
-  clipboard, and piped text stay in real logical order.
-- PDF pages render at 300 DPI by default (`--dpi`); images keep tesseract's
-  normal segmentation (`--psm` overrides).
-- `--model qwen` (default) or `--model gemma`; `--keep` starts a resident
-  model server for repeated use, `--off` stops it, `--status` checks it.
+تفاصيل مفيدة:
 
-## File manager
+- التشغيل التفاعلي ينسخ النتيجة إلى الحافظة (<code dir="ltr">wl-copy</code> أو <code dir="ltr">xclip</code> أو
+  <code dir="ltr">xsel</code>). الأنابيب وملفات <code dir="ltr">-o</code> تحتفظ دائماً بالترتيب المنطقي.
+- تُعرض العربية بترتيب بصري على stdout فقط في الطرفيات التي تعرض من اليسار
+  إلى اليمين؛ أما الملف والحافظة والنص الممرَّر عبر الأنبوب فتبقى بالترتيب
+  المنطقي الحقيقي.
+- تُصيَّر صفحات PDF بدقة 300 DPI افتراضياً (<code dir="ltr">--dpi</code>)؛ وتحتفظ الصور بتقسيم
+  tesseract العادي (<code dir="ltr">--psm</code> يتجاوز ذلك).
+- <code dir="ltr">--model qwen</code> (الافتراضي) أو <code dir="ltr">--model gemma</code>؛ و<code dir="ltr">--keep</code> يشغّل خادم نموذج
+  مقيماً للاستخدام المتكرر، و<code dir="ltr">--off</code> يوقفه، و<code dir="ltr">--status</code> يفحصه.
 
-After `./install.sh`:
+## مدير الملفات
 
-- Nautilus: right-click an image/PDF → **Scripts → OCR** — extract and copy.
-- Nautilus: right-click → **Scripts → OCR + تصحيح** — open the correction GUI,
-  then copy the saved text.
-- “Open With → OCR” is registered through `ocr.desktop`.
+بعد <code dir="ltr">./install.sh</code>:
 
-The wrapper is `ocr-gui`; errors from file-manager runs are logged to
-`~/.cache/ocr/last-error.log`. `zenity` is used for dialogs and
-`wl-clipboard`/`xclip` for the clipboard.
+- Nautilus: انقر بالزر الأيمن على صورة أو PDF ← **Scripts → OCR** —
+  استخراج ونسخ.
+- Nautilus: انقر بالزر الأيمن ← **Scripts → OCR + تصحيح** — افتح واجهة
+  التصحيح، ثم انسخ النص المحفوظ.
+- «Open With → OCR» مسجّل عبر <code dir="ltr">ocr.desktop</code>.
 
-## Optional correction GUI
+المغلِّف هو <code dir="ltr">ocr-gui</code>؛ وتُسجَّل أخطاء التشغيل من مدير الملفات في
+<code dir="ltr">~/.cache/ocr/last-error.log</code>. تُستخدم <code dir="ltr">zenity</code> للحوارات، و
+<code dir="ltr">wl-clipboard</code>/<code dir="ltr">xclip</code> للحافظة.
+
+## واجهة التصحيح الاختيارية
+
+<div dir="ltr">
 
 ```bash
 ./install.sh --with-gui          # asks before the ~483 MB download
@@ -139,38 +169,50 @@ ocr --install-gui
 ocr --xal-status                 # footprint, model cache, caps
 ```
 
-The GUI is [X-AnyLabeling](https://github.com/CVHub520/X-AnyLabeling), kept in
-its own Python venv under `~/.local/share/ocr/xal`; the OCR CLI never imports
-PyQt. It needs Python 3.11+ (the installer can use `uv` to fetch 3.11 if the
-system one is too old or its wheels do not fit).
+</div>
 
-Correction workflow:
+الواجهة هي [X-AnyLabeling](https://github.com/CVHub520/X-AnyLabeling)، وتبقى
+في بيئة Python خاصة تحت <code dir="ltr">~/.local/share/ocr/xal</code>؛ ولا يستورد CLI الخاص بـ
+OCR مكتبة PyQt أبداً. تحتاج Python 3.11 أو أحدث (يمكن للمثبّت استخدام <code dir="ltr">uv</code>
+لجلب 3.11 إذا كانت نسخة النظام قديمة أو لم تتوافق حزمها).
+
+سير عمل التصحيح:
+
+<div dir="ltr">
 
 ```bash
 ocr --correct scan.pdf
 ```
 
-1. Pages are rendered, lines detected (~0.5 s/page), and boxes seeded with
-   OCR text (vision model for sparse pages, tesseract for dense tables).
-2. X-AnyLabeling opens. Select a box, edit its **description**, press
-   **Ctrl+S**, then close the window. Use `D`/`A` for next/previous page.
-3. Only pages actually saved with **Ctrl+S** become training data. Saved text
-   is printed, optionally written with `-o`, and copied to the clipboard.
+</div>
 
-Build a line dataset from reviewed pages:
+1. تُصيَّر الصفحات، وتُكتشف الأسطر (نحو 0.5 ثانية للصفحة)، وتُملأ الصناديق
+   بنص OCR أولي (نموذج الرؤية للصفحات المتفرقة، وtesseract للجداول الكثيفة).
+2. يفتح X-AnyLabeling. اختر صندوقاً، وحرّر **الوصف** (description)، واضغط
+   **Ctrl+S**، ثم أغلق النافذة. استخدم <code dir="ltr">D</code>/<code dir="ltr">A</code> للصفحة التالية/السابقة.
+3. الصفحات المحفوظة فعلاً بـ **Ctrl+S** فقط تصبح بيانات تدريب. يُطبع النص
+   المحفوظ، ويُكتب اختيارياً عبر <code dir="ltr">-o</code>، ويُنسخ إلى الحافظة.
+
+ابنِ مجموعة بيانات أسطر من الصفحات المراجَعة:
+
+<div dir="ltr">
 
 ```bash
 ocr --export-dataset ~/datasets/arabic-lines
 # crops/, rec_gt.txt, labels.jsonl, dataset.json
 ```
 
-Crops are padded, get a white border, and are upscaled 2×. Reruns are
-deterministic and byte-identical; unreviewed sessions are skipped. Use
-`--include-unreviewed` only for testing — it exports raw OCR seeds.
+</div>
 
-## Configuration
+تُضاف هوامش للقصاصات، ويُضاف إطار أبيض، ثم تُكبَّر مرتين. إعادة التشغيل حتمية
+ومتطابقة بايتًا ببايت؛ وتُتجاهل الجلسات غير المراجَعة. استخدم
+<code dir="ltr">--include-unreviewed</code> للاختبار فقط — فهو يصدّر النصوص الأولية الخام.
 
-Optional `~/.config/ocr/config.json` (or `$XDG_CONFIG_HOME/ocr/config.json`):
+## الإعدادات
+
+ملف اختياري <code dir="ltr">~/.config/ocr/config.json</code> (أو <code dir="ltr">$XDG_CONFIG_HOME/ocr/config.json</code>):
+
+<div dir="ltr">
 
 ```json
 {
@@ -186,67 +228,76 @@ Optional `~/.config/ocr/config.json` (or `$XDG_CONFIG_HOME/ocr/config.json`):
 }
 ```
 
-All keys are optional. Command-line flags win; `--no-tashkeel` and `--clip`
-undo the boolean defaults. Invalid JSON or an unknown engine prints a warning
-and falls back to built-in defaults — a broken config never stops OCR.
+</div>
 
-Environment overrides: `OCR_LLAMA_BIN`, `OCR_MODEL_ROOT`, `OCR_XAL_DIR`,
-`OCR_PORT`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`.
+كل المفاتيح اختيارية. خيارات سطر الأوامر لها الأولوية؛ و<code dir="ltr">--no-tashkeel</code>
+و<code dir="ltr">--clip</code> يعكسان القيم المنطقية الافتراضية. JSON غير الصالح أو محرّك غير
+معروف يطبع تحذيراً ويعود إلى الإعدادات المدمجة — الإعدادات المعطوبة لا توقف
+OCR أبداً.
 
-## What gets stored
+متغيرات البيئة المتاحة: <code dir="ltr">OCR_LLAMA_BIN</code>، <code dir="ltr">OCR_MODEL_ROOT</code>، <code dir="ltr">OCR_XAL_DIR</code>،
+<code dir="ltr">OCR_PORT</code>، <code dir="ltr">XDG_CONFIG_HOME</code>، <code dir="ltr">XDG_DATA_HOME</code>، <code dir="ltr">XDG_CACHE_HOME</code>.
 
-| Path | Contents |
+## ما الذي يُخزَّن
+
+| المسار | المحتويات |
 | --- | --- |
-| `~/.local/bin/ocr*` | commands (`ocr`, `ocr-gui`, `ocr-xal`, helpers) |
-| `~/.cache/ocr/` | resident-server pid/log, correction sessions, last GUI error |
-| `~/.config/ocr/config.json` | optional settings |
-| `~/.local/share/ocr/models/` | optional GGUF vision models |
-| `~/.local/share/ocr/xal/` | optional GUI venv + PP-OCRv5 models |
+| <code dir="ltr">~/.local/bin/ocr*</code> | الأوامر (<code dir="ltr">ocr</code>، <code dir="ltr">ocr-gui</code>، <code dir="ltr">ocr-xal</code>، والمساعدات) |
+| <code dir="ltr">~/.cache/ocr/</code> | pid/سجل الخادم المقيم، وجلسات التصحيح، وآخر خطأ للواجهة |
+| <code dir="ltr">~/.config/ocr/config.json</code> | إعدادات اختيارية |
+| <code dir="ltr">~/.local/share/ocr/models/</code> | نماذج رؤية GGUF اختيارية |
+| <code dir="ltr">~/.local/share/ocr/xal/</code> | بيئة الواجهة ونماذج PP-OCRv5 الاختيارية |
 
-Correction sessions are ordinary folders with the rendered page, the
-X-AnyLabeling JSON, and `session.json`; delete them whenever you like.
+جلسات التصحيح مجلدات عادية تحتوي الصفحة المصيَّرة وملف X-AnyLabeling
+و<code dir="ltr">session.json</code>؛ احذفها متى شئت.
 
-## Performance (reference machine, 8 GB VRAM)
+## الأداء (جهاز مرجعي، 8 غيغابايت VRAM)
 
-| Workload | Time |
+| المهمة | الوقت |
 | --- | --- |
-| tesseract, one image/PDF page | < 1 s |
-| PP-OCRv5 line detection, A4 at 300 DPI | ~0.5 s |
-| Qwen3.5-9B whole page, 13 lines | ~30 s |
-| Qwen3.5-9B whole page, 67-cell table | ~25 s |
-| Correction seeding, 67-cell table | ~2 min |
+| tesseract، صورة أو صفحة PDF واحدة | أقل من ثانية |
+| كشف أسطر PP-OCRv5، صفحة A4 بدقة 300 DPI | نحو 0.5 ثانية |
+| Qwen3.5-9B لصفحة كاملة، 13 سطراً | نحو 30 ثانية |
+| Qwen3.5-9B لصفحة كاملة، جدول من 67 خلية | نحو 25 ثانية |
+| تهيئة نصوص التصحيح، جدول من 67 خلية | نحو دقيقتين |
 
-Whole-page transcription is usually faster than per-line recognition, so the
-CLI does not run a separate recognition pass over every detected line. Line
-detection is used by the correction session and the dataset builder.
+عادةً يكون تحويل الصفحة كاملة أسرع من التعرف على كل سطر منفصلاً، لذلك لا
+يشغّل CLI تمريرة تعرّف منفصلة على كل سطر مكتشف. يُستخدم كشف الأسطر في جلسة
+التصحيح وباني مجموعة البيانات.
 
-## Troubleshooting
+## استكشاف الأخطاء
 
-- **`ocr --status` says “not running”** — normal. Start with `ocr --keep` or
-  just run `ocr image.jpg`; a temporary server is started as needed.
-- **`llama-server not found`** — install `llama.cpp` or set `llama_bin`; or
-  use `ocr --fast`.
-- **`tesseract is not installed`** — install `tesseract` plus the `ara` and
-  `eng` traineddata.
-- **No clipboard** — install `wl-clipboard` (Wayland) or `xclip` (X11).
-- **No GUI window** — run `ocr --correct` from a desktop terminal, not SSH;
-  `DISPLAY` or `WAYLAND_DISPLAY` must be set. Check `ocr --xal-status`.
-- **Arabic looks reversed in the terminal** — that is the LTR visual-order
-  display. Use `--raw`, redirect to a file, or paste from the clipboard.
-- **PDF error about a password** — encrypted PDFs are not supported; decrypt
-  them first.
+- **<code dir="ltr">ocr --status</code> يقول «not running»** — هذا طبيعي. ابدأ بـ <code dir="ltr">ocr --keep</code> أو
+  شغّل <code dir="ltr">ocr image.jpg</code> مباشرة؛ يُشغَّل خادم مؤقت عند الحاجة.
+- **<code dir="ltr">llama-server not found</code>** — ثبّت <code dir="ltr">llama.cpp</code> أو اضبط <code dir="ltr">llama_bin</code>؛ أو
+  استخدم <code dir="ltr">ocr --fast</code>.
+- **<code dir="ltr">tesseract is not installed</code>** — ثبّت <code dir="ltr">tesseract</code> مع بيانات اللغة <code dir="ltr">ara</code>
+  و<code dir="ltr">eng</code>.
+- **لا توجد حافظة** — ثبّت <code dir="ltr">wl-clipboard</code> (Wayland) أو <code dir="ltr">xclip</code> (X11).
+- **لا تظهر نافذة الواجهة** — شغّل <code dir="ltr">ocr --correct</code> من طرفية سطح مكتب، لا من
+  SSH؛ يجب ضبط <code dir="ltr">DISPLAY</code> أو <code dir="ltr">WAYLAND_DISPLAY</code>. تحقق من <code dir="ltr">ocr --xal-status</code>.
+- **العربية تظهر معكوسة في الطرفية** — هذا هو العرض البصري للطرفيات التي
+  تعرض من اليسار إلى اليمين. استخدم <code dir="ltr">--raw</code> أو أعد التوجيه إلى ملف أو
+  الصق من الحافظة.
+- **خطأ PDF عن كلمة مرور** — ملفات PDF المشفّرة غير مدعومة؛ فكّ تشفيرها أولاً.
 
-## Uninstall
+## إلغاء التثبيت
+
+<div dir="ltr">
 
 ```bash
 ./uninstall.sh              # remove commands and desktop entries
 ./uninstall.sh --purge      # also remove sessions, config, models, GUI
 ```
 
-## License
+</div>
 
-The OCR tool is MIT licensed. The optional GUI is X-AnyLabeling (GPL-3.0),
-installed separately as a distinct process and never linked into the CLI.
+## الترخيص
 
-This project was built for Arabic documents; contributions and test pages in
-other RTL scripts are welcome.
+أداة OCR مرخّصة بـ MIT. الواجهة الاختيارية هي X-AnyLabeling (GPL-3.0)،
+وتُثبَّت كعملية منفصلة ولا تُربط مع CLI أبداً.
+
+بُني هذا المشروع للمستندات العربية؛ والمساهمات والمستندات بخطوط أخرى
+مرحّب بها.
+
+</div>

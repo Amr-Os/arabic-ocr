@@ -145,6 +145,9 @@ fi
 if [ -f "$REPO_DIR/README.md" ]; then
     install -m 644 "$REPO_DIR/README.md" "$DOCDIR/README.md"
 fi
+if [ -f "$REPO_DIR/README.en.md" ]; then
+    install -m 644 "$REPO_DIR/README.en.md" "$DOCDIR/README.en.md"
+fi
 
 # ---- desktop entry ----------------------------------------------------------
 if [ "$INSTALL_DESKTOP" -eq 1 ]; then

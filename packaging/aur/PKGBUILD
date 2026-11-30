@@ -49,6 +49,8 @@ package() {
   install -Dm644 config.example.json \
     "$pkgdir/usr/share/doc/arabic-ocr/config.example.json"
   install -Dm644 README.md "$pkgdir/usr/share/doc/arabic-ocr/README.md"
+  install -Dm644 README.en.md \
+    "$pkgdir/usr/share/doc/arabic-ocr/README.en.md"
 
   install -d "$pkgdir/usr/share/nautilus/scripts"
   printf '#!/bin/sh\nexec ocr-gui "$@"\n' \

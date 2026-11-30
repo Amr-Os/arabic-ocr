@@ -157,7 +157,8 @@ retyping, and only saved pages reached the dataset.
 
 ### Phase 5b — distribution — **done (published)**
 - Published at <https://github.com/Amr-Os/arabic-ocr> with a CI smoke test and
-  a Nix build check; `v0.1.0` is the first release tag.
+  a Nix build check; `v0.1.0` was the first release, `v0.1.1` has packaging
+  fixes.
 - Portable paths: no hard-coded home/llama/model paths; `XDG_*` and `OCR_*`
   environment overrides, `llama_bin`/`model_root`/`xal_dir`/`port` config keys,
   per-engine `models` overrides. `llama-server`/`llama-mtmd-cli` are discovered
@@ -166,8 +167,11 @@ retyping, and only saved pages reached the dataset.
   installs desktop/Nautilus entries, and never downloads the GUI unless
   `--with-gui` is given. `./uninstall.sh [--purge]` reverses it.
 - `ocr --install-gui` / `ocr-install-gui` replaces the manual install recipe:
-  picks Python 3.11–3.13 (or `uv`), creates the venv, pip-installs XAL, fetches
+  picks Python 3.11+ (or `uv`), creates the venv, pip-installs XAL, fetches
   the three PP-OCRv5 models, verifies SHA-256, and writes `manifest.json`.
+- README is Arabic-first (`README.md`, RTL) with an English mirror
+  (`README.en.md`) and a language switch at the top of both. Commands, paths,
+  and inline code are marked LTR so they stay readable inside the RTL layout.
 - `flake.nix` for NixOS/Nix (CLI wrapped with python/tesseract/poppler/
   clipboard/zenity/llama-cpp, plus dev shell); `packaging/aur/PKGBUILD` for
   Arch; docs for Arch, NixOS, WSL2/Windows, and models.

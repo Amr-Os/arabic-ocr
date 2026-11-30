@@ -36,7 +36,8 @@
               mkdir -p $out/bin $out/share/doc/ocr $out/share/applications
               install -m755 bin/ocr bin/ocr-gui bin/ocr-xal bin/ocr-lines \
                 bin/ocr-dataset bin/ocr-install-gui $out/bin/
-              install -m644 config.example.json README.md $out/share/doc/ocr/
+              install -m644 config.example.json README.md README.en.md \
+                $out/share/doc/ocr/
               sed "s|@BINDIR@|$out/bin|g" desktop/ocr.desktop.in \
                 > $out/share/applications/ocr.desktop
               for f in $out/bin/ocr $out/bin/ocr-gui; do
