@@ -155,7 +155,9 @@ retyping, and only saved pages reached the dataset.
 - Acceptance: wrapper dispatch verified for both modes with stub binaries;
   one real Nautilus click remains (needs the user's desktop session).
 
-### Phase 5b — distribution — **done (publication next)**
+### Phase 5b — distribution — **done (published)**
+- Published at <https://github.com/Amr-Os/arabic-ocr> with a CI smoke test and
+  a Nix build check; `v0.1.0` is the first release tag.
 - Portable paths: no hard-coded home/llama/model paths; `XDG_*` and `OCR_*`
   environment overrides, `llama_bin`/`model_root`/`xal_dir`/`port` config keys,
   per-engine `models` overrides. `llama-server`/`llama-mtmd-cli` are discovered

@@ -1,5 +1,7 @@
 # Arabic OCR — local, private, Arabic-first
 
+[![ci](https://github.com/Amr-Os/arabic-ocr/actions/workflows/ci.yml/badge.svg)](https://github.com/Amr-Os/arabic-ocr/actions/workflows/ci.yml)
+
 A small Linux OCR tool that reads **Arabic first**, English second, and keeps
 everything on your machine. It handles images and PDFs, reproduces tables,
 runs from the terminal or the file manager, and can optionally open a
