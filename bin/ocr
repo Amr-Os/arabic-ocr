@@ -1,0 +1,1491 @@
+#!/usr/bin/env python3
+"""
+ocr — Arabic (primary) & English OCR, usable from the terminal and the file manager.
+
+Engine order (default):
+  1. Local vision model (llama.cpp) — Qwen3.5-9B for best Arabic accuracy
+  2. tesseract ara+eng              — instant fallback, always offline
+
+Usage:
+  ocr IMAGE [IMAGE...]              transcribe to stdout, and to the clipboard
+  ocr PDF.pdf                       transcribe a PDF page by page (--- Page N ---)
+  ocr -o DIR IMAGE...               save each transcription to DIR/<name>.txt
+  ocr -o DIR --split-pages doc.pdf  save one txt per PDF page (doc.page-01.txt)
+  ocr --text-layer doc.pdf          use embedded PDF text when present, OCR the rest
+  ocr --fast IMAGE|PDF              tesseract only (instant, no model load)
+  ocr --keep [IMAGE...]             start the resident model server (fast repeated use)
+  ocr --off                         stop the resident model server
+  ocr --status                      show whether the model server is running
+  ocr --xal-status                  show X-AnyLabeling install + disk usage
+  ocr --install-gui                 install the optional correction GUI (~500 MB)
+  ocr --model qwen|gemma IMAGE...   choose the vision model
+  ocr --lang ara+eng --psm 3 ...    tesseract options (with --fast / fallback)
+  ocr --no-clip IMAGE...            do not copy the result to the clipboard
+  ocr --tashkeel IMAGE...           keep Arabic diacritics (removed by default)
+  ocr --raw IMAGE...                print logical order (no terminal RTL display fix)
+
+On an interactive terminal the transcription is also copied to the clipboard,
+and Arabic is reordered/shaped for terminals that draw text left-to-right
+(visual order).  Rewritten lines keep logical order for pipes, -o files and
+the clipboard.  Use --raw to print logical order and --no-clip to skip copying.
+
+Everything runs locally: local llama.cpp build, local GGUF models, local tesseract.
+No network access is required at any point.
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+# ---------------------------------------------------------------- configuration
+
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME")
+                 or (Path.home() / ".local" / "share"))
+CACHE_HOME = Path(os.environ.get("XDG_CACHE_HOME")
+                  or (Path.home() / ".cache"))
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME")
+                   or (Path.home() / ".config"))
+
+HOST = "127.0.0.1"
+PORT = 18931  # arbitrary local port for the resident server
+
+
+def _engine_defs(root: Path) -> dict:
+    """Built-in model names below ``root`` (see docs/models.md)."""
+    return {
+        "qwen": {
+            "label": "Qwen3.5-9B",
+            "model": root / "Qwen3.5-9B-GGUF" / "Qwen3.5-9B-Q4_K_M.gguf",
+            "mmproj": root / "Qwen3.5-9B-GGUF" / "mmproj-Qwen3.5-9B-BF16.gguf",
+            "cli_extra": [],
+        },
+        "gemma": {
+            "label": "gemma-4-12B-it-QAT",
+            "model": root / "gemma-4-12B-it-QAT-GGUF"
+                          / "gemma-4-12B-it-QAT-Q4_0.gguf",
+            "mmproj": root / "gemma-4-12B-it-QAT-GGUF"
+                            / "mmproj-gemma-4-12B-it-QAT-BF16.gguf",
+            "cli_extra": ["--jinja"],  # gemma uses a custom Jinja template
+        },
+    }
+
+
+DEFAULT_ENGINE = "qwen"
+MODEL_ROOT = DATA_HOME / "ocr" / "models"
+ENGINES = _engine_defs(MODEL_ROOT)
+
+# llama.cpp is looked up on PATH unless --llama-bin / config says otherwise.
+LLAMA_SERVER = Path("llama-server")
+LLAMA_MTMD = Path("llama-mtmd-cli")
+
+STATE_DIR = CACHE_HOME / "ocr"
+CORRECT_DIR = STATE_DIR / "correct"
+CONFIG_DIR = CONFIG_HOME / "ocr"
+CONFIG_PATH = CONFIG_DIR / "config.json"
+PIDFILE = STATE_DIR / "llama-server.pid"     # JSON: {"pid": int, "engine": str, "port": int}
+SERVER_LOG = STATE_DIR / "llama-server.log"
+
+# X-AnyLabeling lives in an isolated venv (Python 3.11) and never inside the
+# CLI's own process; the CLI talks to it through helper subprocesses only.
+XAL_DIR = DATA_HOME / "ocr" / "xal"
+XAL_VENV = XAL_DIR / "venv"
+XAL_DATA = XAL_DIR / "anylabeling_data"
+XAL_MODELS = XAL_DATA / "models"
+XAL_MANIFEST = XAL_DIR / "manifest.json"
+XAL_LAUNCHER = Path("ocr-xal")
+XAL_DOWNLOAD_CAP = 700 * 1024 ** 2   # hard cap for XAL wheels + models
+XAL_MODELS_CAP = 64 * 1024 ** 2
+
+
+def _sibling(name: str) -> Path | None:
+    """A helper installed next to this script (works with a custom prefix)."""
+    try:
+        here = Path(__file__).resolve().parent
+    except NameError:
+        return None
+    candidate = here / name
+    return candidate if candidate.is_file() else None
+
+
+def find_helper(name: str) -> str | None:
+    sibling = _sibling(name)
+    return shutil.which(name) or (str(sibling) if sibling else None)
+
+
+def apply_config(cfg: dict) -> None:
+    """Apply paths/options from config and the OCR_* environment variables."""
+    global LLAMA_SERVER, LLAMA_MTMD, MODEL_ROOT, ENGINES
+    global XAL_DIR, XAL_VENV, XAL_DATA, XAL_MODELS, XAL_MANIFEST, XAL_LAUNCHER
+    global PORT
+
+    llama = os.environ.get("OCR_LLAMA_BIN") or cfg.get("llama_bin")
+    if isinstance(llama, str) and llama.strip():
+        base = Path(llama).expanduser()
+        if base.is_dir():
+            LLAMA_SERVER = base / "llama-server"
+            LLAMA_MTMD = base / "llama-mtmd-cli"
+        else:
+            LLAMA_SERVER = base
+            LLAMA_MTMD = base.with_name("llama-mtmd-cli")
+    else:
+        server = shutil.which("llama-server")
+        mtmd = shutil.which("llama-mtmd-cli")
+        if server:
+            LLAMA_SERVER = Path(server)
+        if mtmd:
+            LLAMA_MTMD = Path(mtmd)
+
+    root = os.environ.get("OCR_MODEL_ROOT") or cfg.get("model_root")
+    if isinstance(root, str) and root.strip():
+        MODEL_ROOT = Path(root).expanduser()
+    else:
+        MODEL_ROOT = DATA_HOME / "ocr" / "models"
+    ENGINES = _engine_defs(MODEL_ROOT)
+
+    overrides = cfg.get("models")
+    if isinstance(overrides, dict):
+        for name, spec in overrides.items():
+            engine = ENGINES.get(name)
+            if engine is None or not isinstance(spec, dict):
+                continue
+            for key in ("model", "mmproj"):
+                value = spec.get(key)
+                if isinstance(value, str) and value.strip():
+                    engine[key] = Path(value).expanduser()
+
+    xal = os.environ.get("OCR_XAL_DIR") or cfg.get("xal_dir")
+    if isinstance(xal, str) and xal.strip():
+        XAL_DIR = Path(xal).expanduser()
+    else:
+        XAL_DIR = DATA_HOME / "ocr" / "xal"
+    XAL_VENV = XAL_DIR / "venv"
+    XAL_DATA = XAL_DIR / "anylabeling_data"
+    XAL_MODELS = XAL_DATA / "models"
+    XAL_MANIFEST = XAL_DIR / "manifest.json"
+    launcher = find_helper("ocr-xal")
+    XAL_LAUNCHER = Path(launcher) if launcher else Path("ocr-xal")
+
+    port = os.environ.get("OCR_PORT") or cfg.get("port")
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        port = 18931
+    if not 1024 < port < 65536:
+        port = 18931
+    PORT = port
+
+
+# GPU tuning: 'auto' lets llama.cpp fit the model into free VRAM (8 GB here)
+NGPU_LAYERS = "auto"
+# Batch sizes also bound the vision token budget: an A4 page at 300 DPI needs
+# ~1k image tokens for small text/table digits to survive the encoder.
+CTX, BATCH, UBATCH = 8192, 1024, 1024
+
+SYSTEM_PROMPT = (
+    "You are a precise OCR engine. Transcribe every piece of text in the image exactly "
+    "as written, keeping line breaks and paragraph structure. Arabic and English must "
+    "both be transcribed faithfully, including diacritics if present. If the image "
+    "contains a table, reproduce each row on its own line with columns separated by "
+    "\" | \" so the layout stays readable. Pay extreme "
+    "attention to visually similar Arabic letters (ح/خ، س/ش، ر/ز، ذ/د، ه/ة، ي/ى، "
+    "ع/غ، ق/ك) and verify each word, number and digit against the image before writing it. "
+    "Output ONLY the raw transcription: no commentary, no markdown, no quotation "
+    "marks, no labels, no explanations."
+)
+USER_PROMPT = "OCR the image."
+SENTINEL = "<<<OCR_OUTPUT>>>"
+
+TESSERACT = shutil.which("tesseract")
+TESSERACT_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
+
+# Arabic diacritics: harakat, tanween, shadda, sukun, superscript alef and the
+# Quranic annotation marks.  Hamza/maddah (U+0653-0655) are parts of letters
+# (أ إ آ), so they are deliberately not in this class.
+TASHKEEL_RE = re.compile(
+    "[\u0610-\u061a\u064b-\u0652\u0656-\u065f\u0670"
+    "\u06d6-\u06dc\u06df-\u06e4\u06e7-\u06e8\u06ea-\u06ed"
+    "\u08d3-\u08e1\u08e3-\u08ff]"
+)
+
+
+def log(msg: str) -> None:
+    """Progress / diagnostics go to stderr so stdout stays pure text."""
+    print(msg, file=sys.stderr, flush=True)
+
+
+def die(msg: str, code: int = 1) -> "NoReturn":  # type: ignore[valid-type]
+    print(f"ocr: error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+# ---------------------------------------------------------------- output helpers
+
+def _arabic_present(text: str) -> bool:
+    return any("\u0600" <= ch <= "\u06ff" or "\ufb50" <= ch <= "\ufeff"
+               for ch in text)
+
+
+def visual_text(text: str) -> str:
+    """Reorder Arabic lines into terminal-visual order (LTR terminal, no bidi).
+
+    Terminals that lack bidi support draw logical-order Arabic left to right,
+    which looks reversed.  Shaping (joins) + the Unicode bidi algorithm give
+    the visual order such a terminal needs.  Used for stdout only: files,
+    pipes and the clipboard keep the real logical order.
+    """
+    if not _arabic_present(text):
+        return text
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+    except ImportError:
+        return text
+    out = []
+    for line in text.split("\n"):
+        if not _arabic_present(line):
+            out.append(line)
+            continue
+        try:
+            out.append(get_display(arabic_reshaper.reshape(line)))
+        except Exception:
+            out.append(line)
+    return "\n".join(out)
+
+
+def remove_tashkeel(text: str) -> str:
+    """Drop Arabic diacritics (tashkeel) but keep letters such as أ إ آ."""
+    return TASHKEEL_RE.sub("", text)
+
+
+def copy_to_clipboard(text: str) -> bool:
+    """Put text on the system clipboard (Wayland preferred, X11 fallback)."""
+    if not text.strip():
+        return False
+    tools: list[list[str]] = []
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+        tools.append(["wl-copy"])
+    if os.environ.get("DISPLAY"):
+        if shutil.which("xclip"):
+            tools.append(["xclip", "-selection", "clipboard", "-in"])
+        if shutil.which("xsel"):
+            tools.append(["xsel", "--clipboard", "--input"])
+    if not tools and shutil.which("wl-copy"):
+        tools.append(["wl-copy"])
+    for cmd in tools:
+        try:
+            proc = subprocess.run(cmd, input=text, text=True,
+                                  stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=15)
+            if proc.returncode == 0:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return False
+
+
+# ---------------------------------------------------------------- X-AnyLabeling
+
+def dir_size(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += (Path(root) / name).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def xal_version() -> str | None:
+    """Version from the venv's dist-info, without importing the package."""
+    for dist in XAL_VENV.glob("lib/python*/site-packages/x_anylabeling_cvhub-*.dist-info"):
+        name = dist.name
+        if "-" in name:
+            return name.split("-", 1)[1].removesuffix(".dist-info")
+    return None
+
+
+def xal_status() -> int:
+    """Report the X-AnyLabeling install and its footprint against the caps."""
+    version = xal_version()
+    venv_size = dir_size(XAL_VENV)
+    data_size = dir_size(XAL_DATA)
+    models_size = dir_size(XAL_MODELS)
+
+    if not version:
+        print("xal: not installed (the GUI is optional)")
+        print(f"expected venv: {XAL_VENV}")
+        print("install: ocr --install-gui   (~500 MB download)")
+        return 0
+
+    manifest: dict = {}
+    if XAL_MANIFEST.exists():
+        try:
+            manifest = json.loads(XAL_MANIFEST.read_text())
+        except (OSError, ValueError):
+            manifest = {}
+    download = int(manifest.get("download_bytes_est", 0)) + models_size
+
+    print(f"xal: installed (x-anylabeling-cvhub {version})")
+    print(f"venv:   {venv_size / 1048576:8.1f} MB  {XAL_VENV}")
+    print(f"data:   {data_size / 1048576:8.1f} MB  {XAL_DATA}")
+    print(f"models: {models_size / 1048576:8.1f} MB  (cap "
+          f"{XAL_MODELS_CAP / 1048576:.0f} MB)")
+    if download:
+        print(f"download: {download / 1048576:.0f} MB so far "
+              f"(cap {XAL_DOWNLOAD_CAP / 1048576:.0f} MB)")
+    print(f"total on disk: {(venv_size + data_size) / 1048576:.1f} MB")
+
+    found = [label for name, label in (
+        ("ppocrv5_mobile_det_infer.onnx", "det"),
+        ("ppocrv5_mobile_rec_infer.onnx", "rec"),
+        ("ch_ppocr_mobile_v2.0_cls_infer.onnx", "cls"),
+    ) if any(XAL_MODELS.rglob(name))]
+    print("ppocr:  " + (", ".join(found) if found else "no models cached yet"))
+
+    if manifest.get("installed_at"):
+        print(f"since:  {manifest['installed_at']}")
+    print(f"launcher: {'yes' if XAL_LAUNCHER.exists() else 'missing'}")
+
+    over = download > XAL_DOWNLOAD_CAP or models_size > XAL_MODELS_CAP
+    print("cap:    " + ("EXCEEDED" if over else "ok"))
+    return 1 if over else 0
+
+
+# ---------------------------------------------------------------- resident server
+
+def server_info() -> dict | None:
+    """Return pidfile info if the resident server is (probably) running."""
+    try:
+        info = json.loads(PIDFILE.read_text())
+    except (OSError, ValueError):
+        return None
+    try:
+        os.kill(int(info["pid"]), 0)
+    except (OSError, ValueError, KeyError):
+        PIDFILE.unlink(missing_ok=True)
+        return None
+    return info
+
+
+def server_alive(port: int) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://{HOST}:{port}/health", timeout=3):
+            return True
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def start_server(engine: str) -> dict:
+    """Start llama-server and wait until /health responds. Returns info dict."""
+    cfg = ENGINES[engine]
+    for p in (cfg["model"], cfg["mmproj"]):
+        if not p.exists():
+            die(f"model file not found: {p}")
+    if not LLAMA_SERVER.exists():
+        die(f"llama-server not found: {LLAMA_SERVER} — install llama.cpp or "
+            f"set \"llama_bin\" in {CONFIG_PATH}")
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    # keep the previous run's log for debugging, but start fresh each launch
+    SERVER_LOG.write_text(f"--- starting {cfg['label']} engine={engine} ---\n")
+
+    cmd = [
+        str(LLAMA_SERVER),
+        "-m", str(cfg["model"]),
+        "--mmproj", str(cfg["mmproj"]),
+        "--host", HOST, "--port", str(PORT),
+        "-ngl", str(NGPU_LAYERS),
+        "-c", str(CTX), "-b", str(BATCH), "-ub", str(UBATCH),
+        "--reasoning", "on",
+        "--reasoning-budget", "256",  # tiny thinking budget: fast AND accurate
+        "--no-webui",
+    ]
+    log(f"starting model server ({cfg['label']}) — first load takes ~1-2 min ...")
+    log(f"  log: {SERVER_LOG}")
+    with SERVER_LOG.open("a") as lf:
+        proc = subprocess.Popen(
+            cmd, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True
+        )
+
+    info = {"pid": proc.pid, "engine": engine, "port": PORT}
+    PIDFILE.write_text(json.dumps(info))
+
+    deadline = time.time() + 240
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            PIDFILE.unlink(missing_ok=True)
+            tail = "\n".join(SERVER_LOG.read_text(errors="replace").splitlines()[-15:])
+            die(f"model server exited early (exit {proc.returncode}). Log tail:\n{tail}")
+        if server_alive(PORT):
+            log(f"model server ready on {HOST}:{PORT}")
+            return info
+        time.sleep(2)
+
+    PIDFILE.unlink(missing_ok=True)
+    proc.send_signal(signal.SIGTERM)
+    die(f"model server did not become healthy within 240s; see {SERVER_LOG}")
+
+
+def stop_server() -> int:
+    """Stop the resident server. Returns 0 if something was stopped."""
+    info = server_info()
+    if not info:
+        log("model server is not running")
+        return 0
+    pid = int(info["pid"])
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        PIDFILE.unlink(missing_ok=True)
+        log("model server was not running")
+        return 0
+    for _ in range(30):
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            break
+        time.sleep(0.5)
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    PIDFILE.unlink(missing_ok=True)
+    log("model server stopped")
+    return 0
+
+
+# ---------------------------------------------------------------- engines
+
+def _data_uri(image: Path) -> str:
+    mime = mimetypes.guess_type(str(image))[0] or "application/octet-stream"
+    b64 = base64.b64encode(image.read_bytes()).decode()
+    return f"data:{mime};base64,{b64}"
+
+
+def _clean_vlm_text(text: str) -> str:
+    """Normalise model output: strip Gemma-style reasoning-channel wrappers."""
+    if "<channel|>" in text:
+        text = text.rsplit("<channel|>", 1)[-1]
+    lines = [
+        ln for ln in text.splitlines()
+        if not ln.strip().startswith(("<|channel>", "</channel>"))
+    ]
+    return "\n".join(lines).strip()
+
+
+def vlm_via_server(image: Path) -> str:
+    """OCR using the resident llama-server (OpenAI-compatible API)."""
+    payload = {
+        "model": "ocr",
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": USER_PROMPT},
+                    {"type": "image_url", "image_url": {"url": _data_uri(image)}},
+                ],
+            },
+        ],
+        "temperature": 0,
+        "max_tokens": 4096,
+    }
+    req = urllib.request.Request(
+        f"http://{HOST}:{PORT}/v1/chat/completions",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=900) as resp:
+        data = json.loads(resp.read().decode())
+    try:
+        text = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError(f"unexpected API response: {str(data)[:300]}")
+    if not isinstance(text, str):
+        raise RuntimeError(f"unexpected API response: {str(data)[:300]}")
+    text = _clean_vlm_text(text)
+    if not text.strip():
+        raise RuntimeError("model returned empty text")
+    return text
+
+
+def vlm_per_call(image: Path, engine: str) -> str:
+    """OCR by loading the model for a single invocation of llama-mtmd-cli."""
+    cfg = ENGINES[engine]
+    for p in (cfg["model"], cfg["mmproj"]):
+        if not p.exists():
+            raise RuntimeError(f"model file not found: {p}")
+    if not LLAMA_MTMD.exists():
+        raise RuntimeError(
+            f"llama-mtmd-cli not found: {LLAMA_MTMD} — install llama.cpp "
+            f"or set \"llama_bin\" in {CONFIG_PATH}")
+
+    cmd = [
+        str(LLAMA_MTMD),
+        "-m", str(cfg["model"]),
+        "--mmproj", str(cfg["mmproj"]),
+        "-ngl", str(NGPU_LAYERS),
+        "-c", str(CTX), "-b", str(BATCH), "-ub", str(UBATCH),
+        "-n", "4096", "--temp", "0",
+        "-sys", SYSTEM_PROMPT,
+        "-p", f"{USER_PROMPT}\n{SENTINEL}",
+        "--image", str(image),
+    ]
+    cmd += cfg.get("cli_extra", [])
+    env = dict(os.environ)
+    if engine == "qwen":
+        # same small thinking budget as the resident server (mtmd-cli has no
+        # --reasoning-budget flag, but honours the llama.cpp env var)
+        env["LLAMA_ARG_THINK_BUDGET"] = "256"
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, errors="replace", timeout=1800, env=env
+    )
+    out = proc.stdout or ""
+    if proc.returncode != 0:
+        tail = "\n".join((proc.stderr or "").splitlines()[-10:])
+        raise RuntimeError(f"llama-mtmd-cli exited {proc.returncode}: {tail}")
+
+    # Strip the prompt echo (everything up to the sentinel, if echoed at all)
+    # and any stray llama.cpp log lines that may share stdout.
+    text = out.split(SENTINEL)[-1]
+    cleaned = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("generate:", "load_backend:", "print_info:")):
+            continue
+        if stripped[:2].isdigit() and stripped[2:3] == "." and stripped.count(".") >= 2:
+            continue  # llama.cpp timestamped log line, e.g. "0.33.227.202 I ..."
+        cleaned.append(line)
+    text = _clean_vlm_text("\n".join(cleaned))
+    if not text:
+        raise RuntimeError("model produced no text")
+    return text
+
+
+def tesseract_ocr(image: Path, lang: str, psm: int | None) -> str:
+    """OCR with tesseract. Converts exotic formats to PNG via Pillow if needed."""
+    if not TESSERACT:
+        raise RuntimeError("tesseract is not installed")
+
+    def run(src: Path) -> str:
+        cmd = [TESSERACT, str(src), "stdout", "-l", lang]
+        if psm is not None:
+            cmd += ["--psm", str(psm)]
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, errors="replace", timeout=300
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"tesseract failed: {(proc.stderr or '').strip().splitlines()[-1] if proc.stderr else 'unknown error'}"
+            )
+        return proc.stdout
+
+    try:
+        return run(image)
+    except RuntimeError:
+        # tesseract only reads a handful of formats; try a PNG round-trip
+        if image.suffix.lower() not in TESSERACT_EXTS:
+            try:
+                from PIL import Image
+            except ImportError:
+                raise
+            with tempfile.NamedTemporaryFile(suffix=".png") as tmp:
+                Image.open(image).convert("RGB").save(tmp.name)
+                return run(Path(tmp.name))
+        raise
+
+
+# ---------------------------------------------------------------- pdf support
+
+_BIDI_CONTROLS = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+# PDF pages are document-like (tables, columns, headings): tesseract's
+# "uniform block" segmentation reads them far better than the default psm 3
+# (verified on a real Arabic schedule table at 300 DPI).
+PDF_PSM_DEFAULT = 6
+
+
+def pdf_page_count(pdf: Path) -> int:
+    """Read the page count (and surface encryption/password errors) via pdfinfo."""
+    try:
+        proc = subprocess.run(
+            ["pdfinfo", str(pdf)], capture_output=True, text=True,
+            errors="replace", timeout=60,
+        )
+    except FileNotFoundError:
+        die("pdfinfo not found — install poppler-utils")
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        if "password" in err.lower() or "encrypt" in err.lower():
+            die(f"PDF is encrypted (password required): {pdf.name}")
+        die(f"pdfinfo failed for {pdf.name}: {err.splitlines()[-1] if err else 'unknown error'}")
+    for line in proc.stdout.splitlines():
+        if line.startswith("Pages:"):
+            return int(line.split(":", 1)[1].strip())
+    die(f"could not read page count: {pdf.name}")
+
+
+def pdf_page_image(pdf: Path, page: int, dpi: int, tmp: Path) -> Path:
+    """Render one PDF page to a PNG in tmp; returns the image path."""
+    prefix = tmp / f"pg{os.getpid()}-{page}"
+    try:
+        proc = subprocess.run(
+            ["pdftoppm", "-png", "-r", str(dpi), "-f", str(page), "-l", str(page),
+             str(pdf), str(prefix)],
+            capture_output=True, text=True, errors="replace", timeout=300,
+        )
+    except FileNotFoundError:
+        die("pdftoppm not found — install poppler-utils")
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        if "password" in err.lower() or "encrypt" in err.lower():
+            die(f"PDF is encrypted (password required): {pdf.name}")
+        die(f"pdftoppm failed for {pdf.name} page {page}: "
+            f"{err.splitlines()[-1] if err else 'unknown error'}")
+    rendered = sorted(tmp.glob(prefix.name + "*.png"))
+    if not rendered:
+        die(f"pdftoppm produced no image for {pdf.name} page {page}")
+    return rendered[0]
+
+
+# ---------------------------------------------------------------- correction GUI
+
+def _correction_slug(text: str) -> str:
+    keep = [c if c.isalnum() or c in "-._" else "_" for c in text]
+    return "".join(keep)[:40] or "doc"
+
+
+VLM_SEED_MAX_LINES = 120  # above this, per-crop tesseract is faster
+VLM_SEED_BATCH = 6        # crops per model request (context-safe)
+SEED_SYSTEM_PROMPT = (
+    "You transcribe one-line image crops. Each image contains exactly one line "
+    "of text; transcribe that line only, exactly as written, in Arabic and/or "
+    "English. Never merge, split or reorder the crops. Output exactly one line "
+    "per image, in the given order: no numbering, no labels, no commentary."
+)
+
+
+def _group_row_texts(shapes: list[dict]) -> list[str]:
+    """Rebuild rows from corrected shapes (cells in a row joined by ' | ')."""
+    items: list[dict] = []
+    for sh in shapes:
+        desc = " ".join(str(sh.get("description") or "").split())
+        points = sh.get("points") or []
+        if not desc or len(points) < 4:
+            continue
+        xs = [p[0] for p in points]
+        ys = [p[1] for p in points]
+        items.append({
+            "desc": desc,
+            "y0": min(ys),
+            "y1": max(ys),
+            "h": max(ys) - min(ys),
+            "x1": max(xs),
+        })
+    if not items:
+        return []
+
+    rows: list[list[dict]] = []
+    for it in sorted(items, key=lambda z: (z["y0"] + z["y1"]) / 2):
+        for row in rows:
+            # same row when the vertical spans overlap substantially
+            if any(min(it["y1"], z["y1"]) - max(it["y0"], z["y0"])
+                   > 0.5 * min(it["h"], z["h"]) for z in row):
+                row.append(it)
+                break
+        else:
+            rows.append([it])
+
+    # A tall cell (e.g. a day label centred across two course rows) can fall
+    # between rows: attach lone cells to the nearest multi-cell row.  The
+    # tolerance is based on the table's row pitch, not cell height: numeric
+    # cells are much shorter than the vertical distance between rows.
+    def center(row: list[dict]) -> float:
+        return sum((z["y0"] + z["y1"]) / 2 for z in row) / len(row)
+
+    centers = sorted(center(r) for r in rows if len(r) > 1)
+    pitch = (statistics.median(b - a for a, b in zip(centers, centers[1:]))
+             if len(centers) > 1 else 0.0)
+    tolerance = max(0.6 * pitch, 40.0)
+
+    merged: list[list[dict]] = []
+    for i, row in enumerate(rows):
+        if len(row) == 1:
+            candidates = [(r, 0) for r in ([merged[-1]] if merged else [])
+                          if len(r) > 1]
+            if i + 1 < len(rows) and len(rows[i + 1]) > 1:
+                candidates.append((rows[i + 1], 1))
+            if candidates:
+                c = center(row)
+                dist = {idx: (abs(c - center(r)), r) for r, idx in candidates}
+                nearest = min(d for d, _ in dist.values())
+                # near-ties prefer the row above: the day label of the other
+                # days sits on their 10–12 row, so keep that pattern
+                above = dist.get(0)
+                best = above[1] if above and above[0] <= nearest + 20.0 \
+                    else min(dist.values(), key=lambda t: t[0])[1]
+                if nearest <= tolerance:
+                    best.extend(row)
+                    continue
+        merged.append(row)
+    rows = merged
+
+    # Within a row: Arabic reading order is right→left.
+    return [" | ".join(z["desc"] for z in sorted(row, key=lambda z: -z["x1"]))
+            for row in rows]
+
+
+def _xal_annotation(image_name: str, boxes: list[dict],
+                    width: int, height: int) -> dict:
+    shapes = []
+    for i, box in enumerate(boxes, 1):
+        shapes.append({
+            "label": "text",
+            "score": None,
+            "points": box["points"],
+            "group_id": i,
+            "description": box.get("text", ""),
+            "difficult": False,
+            "shape_type": "rectangle",
+            "flags": {},
+            "attributes": {},
+            "kie_linking": [],
+        })
+    return {
+        "version": xal_version() or "4.3.4",
+        "flags": {},
+        "checked": False,
+        "shapes": shapes,
+        "imagePath": image_name,
+        "imageData": None,
+        "imageHeight": height,
+        "imageWidth": width,
+    }
+
+
+def _vlm_seed_batch(crops: list[Path], keep_tashkeel: bool = False) -> list[str]:
+    """Transcribe a batch of line crops in one model request."""
+    n = len(crops)
+    content: list[dict] = [{
+        "type": "text",
+        "text": (f"Transcribe each of the following {n} images in order. "
+                 f"Output exactly {n} lines — one transcription per image, "
+                 "no numbering, no commentary."),
+    }]
+    for crop in crops:
+        content.append({"type": "image_url",
+                        "image_url": {"url": _data_uri(crop)}})
+    payload = {
+        "model": "ocr",
+        "messages": [
+            {"role": "system", "content": SEED_SYSTEM_PROMPT},
+            {"role": "user", "content": content},
+        ],
+        "temperature": 0,
+        "max_tokens": 1024,
+    }
+    req = urllib.request.Request(
+        f"http://{HOST}:{PORT}/v1/chat/completions",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        data = json.loads(resp.read().decode())
+    try:
+        text = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError(f"unexpected API response: {str(data)[:300]}")
+    lines = [ln.strip() for ln in _clean_vlm_text(text).splitlines() if ln.strip()]
+    if len(lines) != n:
+        raise RuntimeError(f"model returned {len(lines)} lines for {n} crops")
+    cleaned = lines if keep_tashkeel else [remove_tashkeel(ln) for ln in lines]
+    return [" ".join(ln.split()) for ln in cleaned]
+
+
+def _vlm_seeds(crop_dir: Path, count: int,
+               keep_tashkeel: bool = False) -> list[str]:
+    seeds: list[str] = []
+    for start in range(0, count, VLM_SEED_BATCH):
+        stop = min(start + VLM_SEED_BATCH, count)
+        crops = [crop_dir / f"line-{i:03d}.png"
+                 for i in range(start + 1, stop + 1)]
+        try:
+            seeds.extend(_vlm_seed_batch(crops, keep_tashkeel))
+            continue
+        except (RuntimeError, OSError, ValueError, KeyError):
+            if len(crops) == 1:
+                seeds.append("")
+                continue
+        # A crop in this batch confused the model: retry them one by one.
+        for crop in crops:
+            try:
+                seeds.extend(_vlm_seed_batch([crop], keep_tashkeel))
+            except (RuntimeError, OSError, ValueError, KeyError):
+                seeds.append("")
+    return seeds
+
+
+def _tesseract_seeds(crop_dir: Path, count: int, lang: str,
+                     keep_tashkeel: bool = False) -> list[str]:
+    seeds: list[str] = []
+    for i in range(1, count + 1):
+        try:
+            text = tesseract_ocr(crop_dir / f"line-{i:03d}.png", lang, 7)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            text = ""
+        if not keep_tashkeel:
+            text = remove_tashkeel(text)
+        seeds.append(" ".join(text.split()))
+    return seeds
+
+
+def run_dataset_export(dest: Path, include_unreviewed: bool = False) -> int:
+    """Export all correction sessions via the venv helper."""
+    helper = find_helper("ocr-dataset")
+    if helper is None:
+        die("ocr-dataset helper not found (re-run ./install.sh)")
+    if not CORRECT_DIR.is_dir() or not any(CORRECT_DIR.iterdir()):
+        die("no correction sessions yet — run `ocr --correct FILE` first")
+    python = XAL_VENV / "bin" / "python"
+    cmd = ([str(python), helper] if python.exists() else [helper])
+    cmd += ["export", str(dest), "--sessions", str(CORRECT_DIR)]
+    if include_unreviewed:
+        cmd.append("--include-unreviewed")
+    proc = subprocess.run(cmd)
+    return proc.returncode
+
+
+def run_correction(images: list[Path], args) -> int:
+    """Build a pre-annotated session, run X-AnyLabeling, collect corrections."""
+    lines_bin = find_helper("ocr-lines")
+    if not xal_version() or not XAL_LAUNCHER.exists():
+        die("X-AnyLabeling is not installed — run: ocr --install-gui")
+    if not lines_bin:
+        die("ocr-lines helper not found (re-run ./install.sh)")
+    python = XAL_VENV / "bin" / "python"
+    if not python.exists():
+        die(f"X-AnyLabeling venv is incomplete: {XAL_VENV}")
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        die("no graphical session (DISPLAY/WAYLAND_DISPLAY not set)")
+
+    session = CORRECT_DIR / (time.strftime("%Y%m%d-%H%M%S") + "-"
+                             + _correction_slug(images[0].stem))
+    work = session / "work"
+    crops_root = session / "crops"
+    work.mkdir(parents=True, exist_ok=False)
+
+    records: list[dict] = []
+    used: set[str] = set()
+
+    for src in images:
+        if src.suffix.lower() != ".pdf":
+            name = f"{src.stem}{src.suffix.lower()}"
+            n = 2
+            while name in used:
+                name = f"{src.stem}-{n}{src.suffix.lower()}"
+                n += 1
+            used.add(name)
+            os.symlink(src.resolve(), work / name)
+            records.append({"src": src, "page": None, "image": name})
+            continue
+
+        n_pages = pdf_page_count(src)
+        selected = parse_page_range(args.pages, n_pages) if args.pages \
+            else list(range(1, n_pages + 1))
+        log(f"  {src.name}: {len(selected)} of {n_pages} page(s)")
+        for pno in selected:
+            rendered = pdf_page_image(src, pno, args.dpi, work)
+            name = f"{src.stem}_p{pno:02d}.png"
+            n = 2
+            while name in used:
+                name = f"{src.stem}_p{pno:02d}-{n}.png"
+                n += 1
+            used.add(name)
+            rendered.rename(work / name)
+            records.append({"src": src, "page": pno, "image": name})
+
+    meta: dict = {
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "status": "prepared",
+        "saved": [],
+        "engine": args.model,
+        "dpi": args.dpi,
+        "tashkeel": bool(args.tashkeel),
+        "items": [{"src": str(r["src"]), "page": r["page"],
+                   "image": r["image"]} for r in records],
+    }
+
+    def write_meta() -> None:
+        (session / "session.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+
+    write_meta()
+    prepared_hashes: dict[str, str] = {}
+
+    for rec in records:
+        img_path = work / rec["image"]
+        crop_dir = crops_root / img_path.stem
+        helper_json = work / f"{img_path.stem}.lines.json"
+        t0 = time.time()
+        proc = subprocess.run(
+            [str(python), lines_bin, str(img_path), "--json", str(helper_json),
+             "--crops", str(crop_dir)],
+            capture_output=True, text=True, errors="replace")
+        if proc.returncode != 0:
+            die(f"line detection failed for {rec['image']}: "
+                f"{(proc.stderr or '').strip()}")
+        detected = json.loads(helper_json.read_text())
+        rec["boxes"] = detected["lines"]
+        rec["width"] = detected["width"]
+        rec["height"] = detected["height"]
+        rec["crop_dir"] = crop_dir
+        helper_json.unlink(missing_ok=True)
+        log(f"  detected: {rec['image']} — {len(rec['boxes'])} lines, "
+            f"{time.time() - t0:.1f}s")
+
+    # Seeds: VLM batches for sparse pages, tesseract for dense tables.
+    resident = server_info()
+    if resident and not server_alive(int(resident["port"])):
+        resident = None
+    temp_server = False
+    if (not args.no_seed and resident is None
+            and any(len(r["boxes"]) <= VLM_SEED_MAX_LINES for r in records)):
+        try:
+            resident = start_server(args.model)
+            temp_server = True
+        except SystemExit:
+            log("  warning: model server unavailable; using tesseract seeds")
+            resident = None
+
+    for rec in records:
+        boxes = rec["boxes"]
+        crop_dir = rec["crop_dir"]
+        seeds: list[str] | None = None
+        if args.no_seed:
+            seeds = [""] * len(boxes)
+        elif resident and len(boxes) <= VLM_SEED_MAX_LINES:
+            try:
+                t0 = time.time()
+                seeds = _vlm_seeds(crop_dir, len(boxes), args.tashkeel)
+                log(f"  seeds: VLM, {len(boxes)} lines — "
+                    f"{time.time() - t0:.1f}s")
+            except (RuntimeError, OSError, ValueError, KeyError) as exc:
+                log(f"  warning: VLM seeds failed ({exc}); using tesseract")
+                seeds = None
+        if seeds is None:
+            t0 = time.time()
+            seeds = _tesseract_seeds(crop_dir, len(boxes), args.lang,
+                                      args.tashkeel)
+            log(f"  seeds: tesseract, {len(boxes)} lines — "
+                f"{time.time() - t0:.1f}s")
+
+        for box, seed in zip(boxes, seeds):
+            box["text"] = seed
+        annotation = _xal_annotation(rec["image"], boxes,
+                                     rec["width"], rec["height"])
+        payload = json.dumps(annotation, ensure_ascii=False, indent=2) + "\n"
+        (work / f"{Path(rec['image']).stem}.json").write_text(
+            payload, encoding="utf-8")
+        prepared_hashes[rec["image"]] = hashlib.sha256(
+            payload.encode("utf-8")).hexdigest()
+
+    if temp_server:
+        stop_server()
+
+    log("opening X-AnyLabeling — fix the text in each box, save (Ctrl+S), "
+        "then quit")
+    rc = subprocess.run([str(XAL_LAUNCHER), "--filename", str(work)]).returncode
+    if rc != 0:
+        log(f"  warning: X-AnyLabeling exited with status {rc}")
+
+    # Only pages the user actually saved (Ctrl+S) become ground truth.
+    saved: list[str] = []
+    for rec in records:
+        jpath = work / f"{Path(rec['image']).stem}.json"
+        try:
+            current = jpath.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if hashlib.sha256(current.encode("utf-8")).hexdigest() \
+                != prepared_hashes.get(rec["image"]):
+            saved.append(rec["image"])
+    meta["saved"] = saved
+    if saved:
+        meta["status"] = "reviewed"
+        meta["reviewed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    write_meta()
+    if saved:
+        log(f"  saved in X-AnyLabeling: {len(saved)} of {len(records)} page(s)")
+    else:
+        log("  nothing was saved in X-AnyLabeling — export will skip this session")
+
+    doc_order: list[Path] = []
+    per_doc: dict[str, list[tuple[int | None, str]]] = {}
+    for rec in records:
+        key = str(rec["src"])
+        if key not in per_doc:
+            per_doc[key] = []
+            doc_order.append(rec["src"])
+        jpath = work / f"{Path(rec['image']).stem}.json"
+        try:
+            data = json.loads(jpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log(f"  warning: cannot read {jpath.name}: {exc}")
+            data = {"shapes": []}
+        text = "\n".join(_group_row_texts(data.get("shapes") or []))
+        if not args.tashkeel:
+            text = remove_tashkeel(text)
+        per_doc[key].append((rec["page"], text))
+
+    parts: list[str] = []
+    for src in doc_order:
+        pages = per_doc[str(src)]
+        if src.suffix.lower() == ".pdf":
+            parts.extend(f"--- Page {pno} ---\n{t}" for pno, t in pages)
+        else:
+            parts.append(pages[0][1] if pages else "")
+    body = "\n\n".join(p.rstrip() for p in parts)
+
+    corrected_path = session / "corrected.txt"
+    corrected_path.write_text(body.rstrip() + "\n", encoding="utf-8")
+    log(f"  session: {session}")
+
+    out_dir: Path | None = None
+    if args.output:
+        out_dir = Path(args.output).expanduser()
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    written: list[Path] = []
+    if out_dir is not None:
+        for src in doc_order:
+            pages = per_doc[str(src)]
+            if src.suffix.lower() == ".pdf":
+                if args.split_pages:
+                    for pno, text in pages:
+                        dest = out_dir / f"{src.stem}.page-{pno:02d}.txt"
+                        dest.write_text(text.rstrip() + "\n", encoding="utf-8")
+                        written.append(dest)
+                else:
+                    doc = "\n\n".join(f"--- Page {pno} ---\n{t}"
+                                      for pno, t in pages)
+                    dest = out_dir / f"{src.stem}.txt"
+                    dest.write_text(doc.rstrip() + "\n", encoding="utf-8")
+                    written.append(dest)
+            else:
+                dest = out_dir / f"{src.stem}.txt"
+                dest.write_text((pages[0][1] if pages else "").rstrip() + "\n",
+                                encoding="utf-8")
+                written.append(dest)
+        for dest in written:
+            print(dest)
+    else:
+        print(body)
+
+    if (body.strip() and not args.no_clip and sys.stdout.isatty()
+            and copy_to_clipboard(body)):
+        log("  copied to clipboard")
+
+    if not body.strip():
+        log("no corrected text was produced")
+        return 1
+    return 0
+
+
+def pdf_page_text(pdf: Path, page: int) -> str | None:
+    """Embedded text layer of one page, or None when there is no text layer.
+
+    Arabic PDFs frequently embed text as presentation forms (isolated,
+    unshaped glyphs like 'اﻟﻴﻮم'); NFKC normalisation rewrites those to
+    real letters ('اليوم'), and stray bidi controls are stripped.
+    """
+    try:
+        proc = subprocess.run(
+            ["pdftotext", "-f", str(page), "-l", str(page), "-enc", "UTF-8",
+             str(pdf), "-"],
+            capture_output=True, text=True, errors="replace", timeout=120,
+        )
+    except FileNotFoundError:
+        die("pdftotext not found — install poppler-utils")
+    if proc.returncode != 0:
+        return None
+    text = proc.stdout.strip()
+    if not text:
+        return None
+    text = unicodedata.normalize("NFKC", text)
+    text = _BIDI_CONTROLS.sub("", text)
+    return text.strip() or None
+
+
+def parse_page_range(spec: str, n_pages: int) -> list[int]:
+    """Parse '3', '2-7', '5-' or '-4' into a validated list of page numbers."""
+    spec = spec.strip()
+    try:
+        if "-" in spec:
+            a, _, b = spec.partition("-")
+            start = int(a) if a.strip() else 1
+            end = int(b) if b.strip() else n_pages
+        else:
+            start = end = int(spec)
+    except ValueError:
+        die(f"invalid --pages value: {spec!r} (use N, N-M, N- or -M)")
+    start, end = max(1, start), min(n_pages, end)
+    if start > end:
+        die(f"--pages range is empty: {spec!r} (document has {n_pages} page(s))")
+    return list(range(start, end + 1))
+
+
+# ---------------------------------------------------------------- orchestration
+
+def get_text(
+    image: Path,
+    args: argparse.Namespace,
+    resident: dict | None,
+    label: str | None = None,
+    psm: int | None = None,
+) -> str:
+    """Return the transcription, honouring --fast and the tesseract fallback."""
+    name = label or image.name
+    if args.fast:
+        t0 = time.time()
+        text = tesseract_ocr(image, args.lang, args.psm if psm is None else psm)
+        log(f"  tesseract ({args.lang}): {name} — {time.time() - t0:.1f}s")
+        return text
+
+    t0 = time.time()
+    if resident:
+        text = vlm_via_server(image)
+        engine_used = f"{ENGINES[resident['engine']]['label']} (resident)"
+    else:
+        text = vlm_per_call(image, args.model)
+        engine_used = f"{ENGINES[args.model]['label']} (per-call)"
+    log(f"  {engine_used}: {name} — {time.time() - t0:.1f}s")
+    return text
+
+
+def load_config() -> dict:
+    """Optional ~/.config/ocr/config.json; bad values fall back to defaults."""
+    try:
+        raw = CONFIG_PATH.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        print(f"ocr: cannot read {CONFIG_PATH}: {exc}", file=sys.stderr)
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        print(f"ocr: ignoring invalid {CONFIG_PATH}: {exc}", file=sys.stderr)
+        return {}
+    if not isinstance(data, dict):
+        print(f"ocr: ignoring {CONFIG_PATH}: expected a JSON object",
+              file=sys.stderr)
+        return {}
+    return data
+
+
+def main(argv: list[str]) -> int:
+    cfg = load_config()
+    apply_config(cfg)
+    cfg_engine = cfg.get("engine", DEFAULT_ENGINE)
+    if cfg_engine not in ENGINES:
+        print(f"ocr: config engine {cfg_engine!r} unknown; using "
+              f"{DEFAULT_ENGINE}", file=sys.stderr)
+        cfg_engine = DEFAULT_ENGINE
+    cfg_lang = cfg.get("lang", "ara+eng")
+    if not isinstance(cfg_lang, str) or not cfg_lang.strip():
+        cfg_lang = "ara+eng"
+    cfg_dpi = cfg.get("dpi", 300)
+    if not isinstance(cfg_dpi, int) or cfg_dpi < 50:
+        cfg_dpi = 300
+
+    parser = argparse.ArgumentParser(
+        prog="ocr",
+        description="Arabic & English OCR from images and PDFs (local VLM, tesseract fallback).",
+        epilog="examples:  ocr img.png   |   ocr -o out img.jpg   |   ocr --fast img.png"
+        "   |   ocr --keep   |   ocr --off",
+    )
+    parser.add_argument("images", nargs="*", metavar="IMAGE", help="image file(s) to transcribe")
+    parser.add_argument("-o", "--output", metavar="DIR",
+                        help="write each transcription to DIR/<name>.txt instead of stdout")
+    parser.add_argument("--fast", action="store_true",
+                        help="use tesseract only (instant, no model load)")
+    parser.add_argument("--keep", action="store_true",
+                        help="start the resident model server and keep it running")
+    parser.add_argument("--off", action="store_true", help="stop the resident model server")
+    parser.add_argument("--status", action="store_true", help="show resident server status")
+    parser.add_argument("--xal-status", action="store_true",
+                        help="show X-AnyLabeling install status and disk usage")
+    parser.add_argument("--install-gui", action="store_true",
+                        help="download and install the optional X-AnyLabeling "
+                             "correction GUI (about 500 MB)")
+    parser.add_argument("--export-dataset", metavar="DIR",
+                        help="build a line-crop training dataset from all "
+                             "correction sessions into DIR")
+    parser.add_argument("--include-unreviewed", action="store_true",
+                        help="with --export-dataset: also export sessions or "
+                             "pages that were never saved (raw OCR seeds)")
+    parser.add_argument("--model", choices=sorted(ENGINES), default=cfg_engine,
+                        help=f"vision model (default: config or {DEFAULT_ENGINE})")
+    parser.add_argument("--lang", default=cfg_lang, metavar="LANGS",
+                        help=f"tesseract languages (default: config or ara+eng)")
+    parser.add_argument("--psm", type=int, default=None, metavar="N",
+                        help="tesseract page segmentation mode "
+                             "(images: tesseract's 3; PDF pages: 6)")
+    parser.add_argument("--no-fallback", action="store_true",
+                        help="fail instead of falling back to tesseract when the model fails")
+    parser.add_argument("--dpi", type=int, default=cfg_dpi, metavar="N",
+                        help="PDF render resolution (default: config or 300 — "
+                             "higher = more accurate, slower)")
+    parser.add_argument("--split-pages", action="store_true",
+                        help="with -o: write one txt file per PDF page (name.page-01.txt)")
+    parser.add_argument("--text-layer", action="store_true",
+                        help="PDF: use embedded text when present (instant), OCR the rest")
+    parser.add_argument("--pages", metavar="RANGE",
+                        help="PDF page selection: 3, 2-7, 5- (from 5 to end), -4")
+    parser.add_argument("--no-clip", action="store_true",
+                        default=bool(cfg.get("no_clip", False)),
+                        help="do not copy the transcription to the clipboard "
+                             "(it is copied automatically on an interactive run)")
+    parser.add_argument("--clip", dest="no_clip", action="store_false",
+                        default=bool(cfg.get("no_clip", False)),
+                        help="copy to the clipboard (overrides config)")
+    parser.add_argument("--tashkeel", action="store_true",
+                        default=bool(cfg.get("tashkeel", False)),
+                        help="keep Arabic diacritics (tashkeel/harakat); "
+                             "they are removed by default")
+    parser.add_argument("--no-tashkeel", dest="tashkeel", action="store_false",
+                        default=bool(cfg.get("tashkeel", False)),
+                        help="strip Arabic diacritics (overrides config)")
+    parser.add_argument("--correct", action="store_true",
+                        help="open the pages in X-AnyLabeling for correction "
+                             "(detected line boxes with seeded text)")
+    parser.add_argument("--no-seed", action="store_true",
+                        help="with --correct: start with empty text "
+                             "(no tesseract seeding)")
+    parser.add_argument("--raw", action="store_true",
+                        help="print logical text order — disables the visual "
+                             "Arabic reordering used for LTR terminals")
+    args = parser.parse_args(argv)
+
+    # ---- server management actions -------------------------------------
+    if args.off:
+        return stop_server()
+
+    if args.status:
+        info = server_info()
+        if info and server_alive(int(info["port"])):
+            print(f"running: {ENGINES.get(info.get('engine', ''), {}).get('label', '?')} "
+                  f"on {HOST}:{info['port']} (pid {info['pid']})")
+        else:
+            print("not running")
+        return 0
+
+    if args.xal_status:
+        return xal_status()
+
+    if args.install_gui:
+        helper = find_helper("ocr-install-gui")
+        if helper is None:
+            die("ocr-install-gui helper not found (re-run ./install.sh)")
+        return subprocess.run([helper, "--dir", str(XAL_DIR)]).returncode
+
+    if args.export_dataset:
+        return run_dataset_export(Path(args.export_dataset).expanduser(),
+                                  args.include_unreviewed)
+
+    if not args.images and not args.keep:
+        parser.error("no image given (or use --keep / --off / --status)")
+
+    images: list[Path] = []
+    for raw in args.images:
+        if raw.startswith("file:"):  # file managers may pass URIs
+            raw = unquote(urlparse(raw).path)
+        p = Path(raw).expanduser()
+        if not p.exists():
+            die(f"no such file: {p}", code=2)
+        if not p.is_file():
+            die(f"not a file: {p}", code=2)
+        images.append(p.resolve())
+
+    if args.correct:
+        return run_correction(images, args)
+
+    # ---- decide how to run ---------------------------------------------
+    resident = server_info()
+    if resident and not server_alive(int(resident["port"])):
+        resident = None
+
+    if args.keep:
+        if resident and resident["engine"] != args.model:
+            log(f"resident server runs {resident['engine']}; restarting with {args.model}")
+            stop_server()
+            resident = None
+        if not resident:
+            resident = start_server(args.model)
+        elif not args.images:
+            log(f"model server already running: {ENGINES[resident['engine']]['label']}")
+    elif resident and resident["engine"] != args.model:
+        # a server is up but for a different model than requested
+        log(f"resident server runs {resident['engine']}, requested {args.model}; "
+            f"stopping it (use --keep to switch permanently)")
+        stop_server()
+        resident = None
+
+    if not images:
+        # `ocr --keep` with nothing to transcribe: server is up, we're done
+        return 0
+
+    # ---- transcribe ------------------------------------------------------
+    out_dir: Path | None = None
+    if args.output:
+        out_dir = Path(args.output).expanduser()
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    texts: list[str] = []        # segments for stdout (PDF pages carry markers)
+    written: list[Path] = []     # files created under -o (echoed at the end)
+    failures: list[str] = []
+
+    def ocr_unit(path: Path, label: str, psm: int | None = None) -> str | None:
+        """OCR one image/page with the model→tesseract fallback chain."""
+        try:
+            return get_text(path, args, resident, label=label, psm=psm)
+        except (RuntimeError, urllib.error.URLError, OSError, subprocess.TimeoutExpired) as exc:
+            if args.no_fallback or args.fast:
+                failures.append(f"{label}: {exc}")
+                log(f"  FAILED: {label}: {exc}")
+                return None
+            log(f"  warning: model OCR failed for {label} ({exc}); "
+                f"falling back to tesseract")
+            try:
+                t0 = time.time()
+                text = tesseract_ocr(path, args.lang, args.psm if psm is None else psm)
+                log(f"  tesseract (fallback): {label} — {time.time() - t0:.1f}s")
+                return text
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc2:
+                failures.append(f"{label}: {exc2}")
+                log(f"  FAILED: {label}: {exc2}")
+                return None
+
+    def write_out(dest: Path, content: str) -> None:
+        dest.write_text(content.rstrip() + "\n", encoding="utf-8")
+        written.append(dest)
+        log(f"  wrote {dest}")
+
+    for src in images:
+        if src.suffix.lower() != ".pdf":
+            # ---- plain image ---------------------------------------------
+            text = ocr_unit(src, src.name)
+            if text is None:
+                continue
+            if not args.tashkeel:
+                text = remove_tashkeel(text)
+            texts.append(text.rstrip())
+            if out_dir is not None:
+                write_out(out_dir / f"{src.stem}.txt", text)
+            continue
+
+        # ---- PDF: render/extract page by page, respecting page order -----
+        n_pages = pdf_page_count(src)
+        if n_pages < 1:
+            failures.append(f"{src.name}: no pages")
+            log(f"  FAILED: {src.name}: no pages")
+            continue
+        selected = parse_page_range(args.pages, n_pages) if args.pages \
+            else list(range(1, n_pages + 1))
+        log(f"  {src.name}: {len(selected)} of {n_pages} page(s)")
+
+        page_pairs: list[tuple[int, str]] = []   # (real page number, text)
+        with tempfile.TemporaryDirectory(prefix="ocr-pdf-") as tmpd:
+            tmp = Path(tmpd)
+            for pno in selected:
+                label = f"{src.name} p{pno}/{n_pages}"
+                page_text: str | None = None
+                if args.text_layer:
+                    page_text = pdf_page_text(src, pno)
+                    if page_text:
+                        log(f"  {label}: text layer (no OCR needed)")
+                if page_text is None:
+                    page_img = pdf_page_image(src, pno, args.dpi, tmp)
+                    try:
+                        page_psm = args.psm if args.psm is not None else PDF_PSM_DEFAULT
+                        page_text = ocr_unit(page_img, label, psm=page_psm)
+                    finally:
+                        page_img.unlink(missing_ok=True)
+                if not args.tashkeel and page_text:
+                    page_text = remove_tashkeel(page_text)
+                page_pairs.append((pno, (page_text or "").rstrip()))
+
+        # stdout segments: one per page, markers always for PDFs
+        for pno, t in page_pairs:
+            texts.append(f"--- Page {pno} ---\n{t}")
+
+        if out_dir is not None:
+            if args.split_pages:
+                for pno, t in page_pairs:
+                    write_out(out_dir / f"{src.stem}.page-{pno:02d}.txt", t)
+            else:
+                body = "\n\n".join(
+                    f"--- Page {pno} ---\n{t}" for pno, t in page_pairs
+                )
+                write_out(out_dir / f"{src.stem}.txt", body)
+
+    # ---- emit ------------------------------------------------------------
+    # `logical` is the real text: clipboard + files + pipes always get this.
+    logical = "\n\n".join(t.rstrip() for t in texts)
+    show_visual = sys.stdout.isatty() and not args.raw
+
+    if out_dir is not None:
+        for dest in written:
+            print(dest)
+    elif len(texts) == 1:
+        body = texts[0].rstrip()
+        print(visual_text(body) if show_visual else body)
+    else:
+        body = "\n\n".join(t.rstrip() for t in texts)
+        print(visual_text(body) if show_visual else body)
+
+    # Interactive runs also put the transcription on the clipboard.
+    if logical and not args.no_clip and sys.stdout.isatty():
+        if copy_to_clipboard(logical):
+            log("  copied to clipboard")
+        else:
+            log("  warning: could not copy to clipboard")
+
+    if failures:
+        log(f"{len(failures)} item(s) failed")
+        return 1
+    if not texts:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("\nocr: interrupted", file=sys.stderr)
+        sys.exit(130)

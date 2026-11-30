@@ -1,0 +1,11 @@
+{
+  "engine": "qwen",
+  "lang": "ara+eng",
+  "dpi": 300,
+  "tashkeel": false,
+  "no_clip": false,
+  "llama_bin": null,
+  "model_root": null,
+  "xal_dir": null,
+  "port": 18931
+}

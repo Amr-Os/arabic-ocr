@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# ocr-install-gui — install the optional X-AnyLabeling correction GUI.
+#
+# The OCR command and the quick tesseract/vision path never need this.  The
+# GUI is a separate 483 MB download (wheel venv + three PP-OCRv5 models) and
+# lives in its own Python 3.11+ venv under ~/.local/share/ocr/xal.
+#
+# Usage: ocr-install-gui [--yes] [--python PATH] [--dir DIR]
+
+set -euo pipefail
+
+XAL_VERSION="4.3.4"
+WHEEL_BYTES=484442112          # measured wheel download (462 MB)
+MODEL_BYTES=21876757           # det + rec + cls (20.9 MiB)
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+XAL_DIR="${OCR_XAL_DIR:-$DATA_HOME/ocr/xal}"
+PYTHON_ARG=""
+ASSUME_YES=0
+
+die() { printf 'ocr-install-gui: %s\n' "$*" >&2; exit 1; }
+say() { printf '%s\n' "$*"; }
+
+usage() {
+    cat <<'EOF'
+Install the optional X-AnyLabeling correction GUI (about 483 MB download,
+1.4 GB on disk).  The `ocr` command itself works without it.
+
+Usage: ocr-install-gui [options]
+
+  -y, --yes          do not ask for confirmation
+      --python PATH  Python 3.11+ to build the venv with
+      --dir DIR      install under DIR instead of ~/.local/share/ocr/xal
+  -h, --help         show this help
+
+Environment: OCR_XAL_DIR (same as --dir), OCR_GUI_PYTHON (same as --python).
+After a custom --dir, add {"xal_dir": "..."} to ~/.config/ocr/config.json.
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -y|--yes) ASSUME_YES=1 ;;
+        --python) [ "$#" -ge 2 ] || die "--python needs a path"; PYTHON_ARG="$2"; shift ;;
+        --dir) [ "$#" -ge 2 ] || die "--dir needs a path"; XAL_DIR="$2"; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown option: $1 (try --help)" ;;
+    esac
+    shift
+done
+
+XAL_DIR="${XAL_DIR/#\~/$HOME}"
+VENV="$XAL_DIR/venv"
+DATA="$XAL_DIR/anylabeling_data"
+MODEL_DIR="$DATA/models/ch_chinese_cht_en_japan_ppocr_v5-r20250912"
+MODEL_BASE="https://github.com/CVHub520/X-AnyLabeling/releases/download/v3.0.0"
+
+# Already installed?
+if [ -x "$VENV/bin/xanylabeling" ]; then
+    say "X-AnyLabeling is already installed in $XAL_DIR"
+    say "run: ocr --xal-status"
+    exit 0
+fi
+
+say "Optional correction GUI (X-AnyLabeling $XAL_VERSION)"
+say "  install dir: $XAL_DIR"
+printf '  download:    about %d MB\n' $(( (WHEEL_BYTES + MODEL_BYTES) / 1048576 ))
+printf '  disk:        about 1.4 GB\n'
+
+free_kb=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 {print $4}')
+if [ -n "${free_kb:-}" ] && [ "$free_kb" -lt 2097152 ]; then
+    say "warning: less than 2 GB free on $HOME"
+fi
+
+if [ "$ASSUME_YES" -ne 1 ]; then
+    if [ -t 0 ]; then
+        printf 'Continue? [y/N] '
+        read -r answer || answer=""
+    elif [ -r /dev/tty ]; then
+        printf 'Continue? [y/N] ' >/dev/tty
+        read -r answer </dev/tty || answer=""
+    else
+        answer=""
+    fi
+    case "$answer" in
+        y|Y|yes|YES) ;;
+        *) say "cancelled (nothing was downloaded)"; exit 0 ;;
+    esac
+fi
+
+# ---- pick a Python that has PyQt6 wheels ------------------------------------
+suitable() {
+    [ -n "${1:-}" ] && [ -x "$1" ] || return 1
+    "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3,11) else 1)' \
+        >/dev/null 2>&1
+}
+
+PY=""
+if [ -n "$PYTHON_ARG" ]; then
+    PY="$PYTHON_ARG"
+    suitable "$PY" || die "$PY is not Python 3.11+"
+else
+    for cand in "${OCR_GUI_PYTHON:-}" python3.13 python3.12 python3.11 python3; do
+        [ -n "$cand" ] || continue
+        path=$(command -v "$cand" 2>/dev/null || true)
+        if suitable "$path"; then PY="$path"; break; fi
+    done
+fi
+
+if [ -z "$PY" ] && command -v uv >/dev/null 2>&1; then
+    say "No Python 3.11+ found; asking uv to provide Python 3.11 (~30 MB)…"
+    uv python install 3.11 >/dev/null
+    PY=$(uv python find 3.11)
+fi
+[ -n "$PY" ] || die "need Python 3.11+ (install python3.11 or uv, or pass --python PATH)"
+
+say "python: $PY ($("$PY" -c 'import platform; print(platform.python_version())'))"
+
+# ---- venv + wheels ----------------------------------------------------------
+mkdir -p "$XAL_DIR"
+"$PY" -m venv "$VENV" || die "could not create venv at $VENV"
+PIP="$VENV/bin/python"
+"$PIP" -m pip install --upgrade pip >/dev/null
+say "downloading X-AnyLabeling wheels (about 462 MB)…"
+"$PIP" -m pip install --no-cache-dir \
+    "x-anylabeling-cvhub[cpu]==$XAL_VERSION" \
+    || die "pip install failed (see the error above)"
+
+# ---- PP-OCRv5 detection/recognition/classification models -------------------
+mkdir -p "$MODEL_DIR"
+declare -A SHA=(
+    [ppocrv5_mobile_det_infer.onnx]=ef79783d7db8ca8058b3499689c0b762d44417b4b18d5b42a441a5ee87b935cc
+    [ppocrv5_mobile_rec_infer.onnx]=821797e052c74eed8add29893b878cca77d3fb3791c058d041c96e09edc18ed2
+    [ch_ppocr_mobile_v2.0_cls_infer.onnx]=cf443393df5e23f068c113f2ee5ee286918da7c386535a4ccd8c9c815d808445
+)
+
+fetch() {
+    url=$1; dest=$2
+    tmp="$dest.part"
+    rm -f "$tmp"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fL --retry 3 --connect-timeout 20 -o "$tmp" "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$tmp" "$url"
+    else
+        "$PIP" - "$url" "$tmp" <<'PY'
+import sys, urllib.request
+urllib.request.urlretrieve(sys.argv[1], sys.argv[2])
+PY
+    fi
+    mv -f "$tmp" "$dest"
+}
+
+say "downloading PP-OCRv5 line models (about 21 MB)…"
+for name in ppocrv5_mobile_det_infer.onnx ppocrv5_mobile_rec_infer.onnx \
+            ch_ppocr_mobile_v2.0_cls_infer.onnx; do
+    dest="$MODEL_DIR/$name"
+    if [ -f "$dest" ] && \
+       [ "$(sha256sum "$dest" | awk '{print $1}')" = "${SHA[$name]}" ]; then
+        continue
+    fi
+    say "  $name"
+    fetch "$MODEL_BASE/$name" "$dest"
+    got=$(sha256sum "$dest" | awk '{print $1}')
+    [ "$got" = "${SHA[$name]}" ] || die "checksum mismatch for $name"
+done
+
+(
+    cd "$MODEL_DIR"
+    for name in "${!SHA[@]}"; do
+        printf '%s  %s\n' "${SHA[$name]}" "$name"
+    done | sort -k2 > SHA256SUMS
+)
+
+# ---- manifest + final check -------------------------------------------------
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+cat > "$XAL_DIR/manifest.json" <<EOF
+{
+  "product": "ocr",
+  "component": "x-anylabeling",
+  "package": "x-anylabeling-cvhub",
+  "version": "$XAL_VERSION",
+  "python": "$("$PY" -c 'import platform; print(platform.python_version())')",
+  "method": "pip --no-cache-dir, isolated venv",
+  "download_bytes_est": $WHEEL_BYTES,
+  "installed_at": "$now",
+  "work_dir": "$XAL_DIR",
+  "notes": "wheel download measured separately; models cached under anylabeling_data",
+  "models": []
+}
+EOF
+
+# Fill the manifest model list without needing jq.
+"$PIP" - "$XAL_DIR/manifest.json" "$MODEL_DIR" <<'PY'
+import hashlib, json, pathlib, sys
+manifest = pathlib.Path(sys.argv[1])
+model_dir = pathlib.Path(sys.argv[2])
+data = json.loads(manifest.read_text())
+for p in sorted(model_dir.glob("*.onnx")):
+    data["models"].append({
+        "file": f"{model_dir.name}/{p.name}",
+        "bytes": p.stat().st_size,
+        "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+    })
+manifest.write_text(json.dumps(data, indent=2) + "\n")
+PY
+
+say ""
+say "Installed. Check it with:"
+say "  ocr --xal-status"
+say "  ocr --correct IMAGE"
+if [ "$XAL_DIR" != "$DATA_HOME/ocr/xal" ]; then
+    say ""
+    say "Add this to ~/.config/ocr/config.json so ocr finds it:"
+    say "  {\"xal_dir\": \"$XAL_DIR\"}"
+fi

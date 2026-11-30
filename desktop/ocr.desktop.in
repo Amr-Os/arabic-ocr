@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OCR
+Name[ar]=استخراج النص
+GenericName=Image or PDF to text
+GenericName[ar]=تحويل الصورة أو الملف إلى نص
+Comment=Extract text from an image or PDF
+Comment[ar]=استخراج نص الصورة أو الملف
+Exec=@BINDIR@/ocr-gui %F
+Icon=edit-paste
+Terminal=false
+Categories=Utility;
+MimeType=image/png;image/jpeg;image/jpg;image/webp;image/bmp;image/tiff;image/gif;image/x-xpixmap;application/pdf;
+NoDisplay=false
+StartupNotify=false
+Keywords=ocr;scan;arabic;english;text;pdf;مسح;نص;عربي;

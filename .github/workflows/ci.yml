@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3 tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng \
+            poppler-utils imagemagick
+
+      - name: Install
+        run: ./install.sh --prefix "$HOME/.local" --no-nautilus --no-desktop
+
+      - name: Syntax
+        run: |
+          bash -n install.sh uninstall.sh bin/ocr-gui bin/ocr-xal bin/ocr-install-gui
+          python3 -m py_compile bin/ocr bin/ocr-lines bin/ocr-dataset
+
+      - name: Smoke test
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          convert -size 1000x240 xc:white -pointsize 56 \
+            -annotate +40+140 "Hello OCR 2026" /tmp/hello.png
+          ocr --fast --no-clip /tmp/hello.png | tee /tmp/out.txt
+          grep -qi "hello" /tmp/out.txt
+          ocr --xal-status

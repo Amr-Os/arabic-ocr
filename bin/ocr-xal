@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# ocr-xal — launch X-AnyLabeling from the OCR product's isolated venv.
+#
+# The GUI is a separate process: X-AnyLabeling is GPL-3.0 while the `ocr`
+# CLI stays independent, and the CLI never imports PyQt.
+#
+# Usage: ocr-xal [--filename IMAGE_OR_DIR] [--output DIR] [...]
+
+set -u
+
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+XAL_DIR="${OCR_XAL_DIR:-$DATA_HOME/ocr/xal}"
+VENV="$XAL_DIR/venv"
+BIN="$VENV/bin/xanylabeling"
+
+if [ ! -x "$BIN" ]; then
+    echo "ocr-xal: X-AnyLabeling is not installed." >&2
+    echo "          install it with: ocr --install-gui" >&2
+    exit 1
+fi
+
+# Qt on Wayland desktops: XWayland/xcb is the reliable backend for this app.
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
+
+mkdir -p "$XAL_DIR"
+
+# Stay offline and quiet, and keep config/models inside the product directory.
+exec "$BIN" --no-auto-update-check --work-dir "$XAL_DIR" "$@"

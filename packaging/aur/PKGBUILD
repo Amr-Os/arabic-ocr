@@ -1,0 +1,60 @@
+# Maintainer: Amr Alghithi <amr.alghithi12@gmail.com>
+pkgname=arabic-ocr-git
+pkgver=r0.0000000
+pkgrel=1
+pkgdesc="Arabic-first local OCR for images and PDFs (CLI + optional correction GUI)"
+arch=('any')
+url="https://github.com/Amr-Os/arabic-ocr"
+license=('MIT')
+depends=(
+  'python>=3.10'
+  'tesseract'
+  'tesseract-data-ara'
+  'tesseract-data-eng'
+  'poppler'
+)
+optdepends=(
+  'wl-clipboard: clipboard on Wayland'
+  'xclip: clipboard on X11'
+  'zenity: file-manager dialogs'
+  'llama.cpp: local vision model (optional, large)'
+  'tesseract-data-osd: orientation/script detection'
+)
+provides=('ocr')
+conflicts=('ocr')
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$pkgname"
+  git describe --long --tags --abbrev=7 2>/dev/null \
+    | sed 's/^v//; s/\([^-]*-g\)/r\1/; s/-/./g' \
+    || printf 'r%s.%s' "$(git rev-list --count HEAD)" \
+                       "$(git rev-parse --short=7 HEAD)"
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 bin/ocr "$pkgdir/usr/bin/ocr"
+  install -Dm755 bin/ocr-gui "$pkgdir/usr/bin/ocr-gui"
+  install -Dm755 bin/ocr-xal "$pkgdir/usr/bin/ocr-xal"
+  install -Dm755 bin/ocr-lines "$pkgdir/usr/bin/ocr-lines"
+  install -Dm755 bin/ocr-dataset "$pkgdir/usr/bin/ocr-dataset"
+  install -Dm755 bin/ocr-install-gui "$pkgdir/usr/bin/ocr-install-gui"
+
+  install -Dm644 desktop/ocr.desktop.in \
+    "$pkgdir/usr/share/applications/ocr.desktop"
+  sed -i 's|@BINDIR@|/usr/bin|g' "$pkgdir/usr/share/applications/ocr.desktop"
+
+  install -Dm644 config.example.json \
+    "$pkgdir/usr/share/doc/arabic-ocr/config.example.json"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/arabic-ocr/README.md"
+
+  install -d "$pkgdir/usr/share/nautilus/scripts"
+  printf '#!/bin/sh\nexec ocr-gui "$@"\n' \
+    > "$pkgdir/usr/share/nautilus/scripts/OCR"
+  printf '#!/bin/sh\nexec ocr-gui --correct "$@"\n' \
+    > "$pkgdir/usr/share/nautilus/scripts/OCR + تصحيح"
+  chmod 755 "$pkgdir/usr/share/nautilus/scripts/OCR" \
+    "$pkgdir/usr/share/nautilus/scripts/OCR + تصحيح"
+}

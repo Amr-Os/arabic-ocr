@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""ocr-dataset — turn correction sessions into a line-level OCR dataset.
+
+Reads the ``ocr --correct`` sessions under ``~/.cache/ocr/correct`` and writes::
+
+    DIR/crops/<session>/<image>/line-001.png   # padded, 2x, white border
+    DIR/rec_gt.txt                             # "<crop path>\t<text>"
+    DIR/labels.jsonl                           # full metadata, one per line
+    DIR/dataset.json                           # summary + stats
+
+Only lines with a non-empty corrected ``description`` are exported.  Every run
+regenerates the dataset deterministically from the sessions, so re-running is
+idempotent (no duplicate rows, no stale crops).  Corrupt JSON is reported and
+skipped instead of aborting the whole export.
+
+Usage:
+  ocr-dataset export DIR
+  ocr-dataset export DIR --sessions ~/.cache/ocr/correct
+  ocr-dataset export DIR --scale 2 --pad 0.2 --border 6
+
+The helper runs in the X-AnyLabeling venv (OpenCV/NumPy) and is called by
+``ocr --export-dataset DIR``; the CLI itself stays stdlib-only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+SESSIONS_DEFAULT = (Path(os.environ.get("XDG_CACHE_HOME")
+                         or (Path.home() / ".cache")) / "ocr" / "correct")
+PAGE_RE = re.compile(r"_p(\d+)(?:-\d+)?$")
+
+
+def warn(msg: str) -> None:
+    print(f"ocr-dataset: {msg}", file=sys.stderr)
+
+
+def die(msg: str, code: int = 2) -> "NoReturn":  # type: ignore[valid-type]
+    warn(msg)
+    raise SystemExit(code)
+
+
+def atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def clean_text(text: object) -> str:
+    return " ".join(str(text or "").split())
+
+
+def page_from_name(image: str) -> int | None:
+    m = PAGE_RE.search(Path(image).stem)
+    return int(m.group(1)) if m else None
+
+
+def load_session_meta(session: Path) -> tuple[dict[str, dict], dict]:
+    """Return (image -> {src, page}, raw session metadata)."""
+    meta_file = session / "session.json"
+    if not meta_file.is_file():
+        return {}, {}
+    try:
+        data = json.loads(meta_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        warn(f"ignoring bad session metadata {meta_file.name}: {exc}")
+        return {}, {}
+    out: dict[str, dict] = {}
+    for item in data.get("items") or []:
+        image = item.get("image")
+        if isinstance(image, str):
+            out[image] = {"src": item.get("src"), "page": item.get("page")}
+    return out, data
+
+
+def crop_line(img: np.ndarray, points: list, scale: float,
+              pad: float, border: int) -> tuple[np.ndarray, list[int]] | None:
+    """Crop one line, add a white border and upscale. Returns (img, bbox)."""
+    if not points or len(points) < 4:
+        return None
+    xs = [float(p[0]) for p in points]
+    ys = [float(p[1]) for p in points]
+    h, w = img.shape[:2]
+    x0, x1 = min(xs), max(xs)
+    y0, y1 = min(ys), max(ys)
+    bh = y1 - y0
+    if x1 - x0 < 3 or bh < 3:
+        return None
+
+    px = max(2, int(round(pad * bh)))
+    py = max(2, int(round(pad * bh)))
+    xa = max(0, int(np.floor(x0 - px)))
+    xb = min(w, int(np.ceil(x1 + px)))
+    ya = max(0, int(np.floor(y0 - py)))
+    yb = min(h, int(np.ceil(y1 + py)))
+    crop = img[ya:yb, xa:xb]
+    if crop.size == 0:
+        return None
+
+    if border > 0:
+        canvas = np.full((crop.shape[0] + 2 * border,
+                          crop.shape[1] + 2 * border, 3), 255, np.uint8)
+        canvas[border:border + crop.shape[0],
+               border:border + crop.shape[1]] = crop
+        crop = canvas
+
+    if scale and scale != 1:
+        crop = cv2.resize(
+            crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+
+    return crop, [int(round(x0)), int(round(y0)),
+                  int(round(x1)), int(round(y1))]
+
+
+def export(dest: Path, sessions_dir: Path, scale: float, pad: float,
+           border: int, include_unreviewed: bool = False) -> int:
+    if not sessions_dir.is_dir():
+        die(f"no correction sessions at {sessions_dir}")
+    sessions = sorted(p for p in sessions_dir.iterdir()
+                      if p.is_dir() and (p / "work").is_dir())
+    if not sessions:
+        die(f"no correction sessions at {sessions_dir}")
+
+    crops_root = dest / "crops"
+    records: list[dict] = []
+    seen: dict[str, str] = {}
+    stats = {
+        "sessions_scanned": 0,
+        "sessions_used": 0,
+        "sessions_skipped_unreviewed": 0,
+        "pages_skipped_unsaved": 0,
+        "lines_written": 0,
+        "empty_skipped": 0,
+        "duplicates": 0,
+        "missing_images": 0,
+        "bad_json": 0,
+        "stale_crops_removed": 0,
+    }
+    for session in sessions:
+        stats["sessions_scanned"] += 1
+        meta, raw_meta = load_session_meta(session)
+        reviewed_at = raw_meta.get("reviewed_at") or raw_meta.get("created_at")
+        saved = set(raw_meta.get("saved") or [])
+        reviewed = raw_meta.get("status") == "reviewed" and bool(saved)
+        if not include_unreviewed and not reviewed:
+            # Never export OCR seeds as ground truth: require a Ctrl+S save.
+            stats["sessions_skipped_unreviewed"] += 1
+            continue
+        used_here = 0
+        for jfile in sorted((session / "work").glob("*.json")):
+            try:
+                data = json.loads(jfile.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                warn(f"skipping {session.name}/{jfile.name}: {exc}")
+                stats["bad_json"] += 1
+                continue
+            shapes = data.get("shapes") or []
+            image_name = data.get("imagePath") or f"{jfile.stem}.png"
+            if saved and image_name not in saved:
+                stats["pages_skipped_unsaved"] += 1
+                continue
+            image_path = session / "work" / image_name
+            img = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+            if img is None:
+                warn(f"missing image for {session.name}/{jfile.name}: "
+                     f"{image_name}")
+                stats["missing_images"] += 1
+                continue
+
+            info = meta.get(image_name) or {}
+            src = info.get("src")
+            page = info.get("page")
+            if page is None:
+                page = page_from_name(image_name)
+
+            image_stem = Path(image_name).stem
+            for idx, shape in enumerate(shapes, 1):
+                text = clean_text(shape.get("description"))
+                if not text:
+                    stats["empty_skipped"] += 1
+                    continue
+                got = crop_line(img, shape.get("points") or [], scale, pad,
+                                border)
+                if got is None:
+                    stats["empty_skipped"] += 1
+                    continue
+                crop, bbox = got
+                ok, buf = cv2.imencode(".png", crop)
+                if not ok:
+                    warn(f"cannot encode crop {session.name}/{image_stem}/"
+                         f"{idx}")
+                    continue
+                png = buf.tobytes()
+                content = hashlib.sha256(
+                    png + b"\0" + text.encode("utf-8")).hexdigest()
+                if content in seen:
+                    stats["duplicates"] += 1
+                    continue
+                seen[content] = f"{session.name}/{image_stem}/line-{idx:03d}"
+
+                rel = Path("crops") / session.name / image_stem / \
+                    f"line-{idx:03d}.png"
+                atomic_write(dest / rel, png)
+                records.append({
+                    "id": content[:16],
+                    "sha256": content,
+                    "crop": rel.as_posix(),
+                    "text": text,
+                    "source": src,
+                    "page": page,
+                    "session": session.name,
+                    "image": image_name,
+                    "group_id": shape.get("group_id", idx),
+                    "bbox": bbox,
+                    "score": shape.get("score"),
+                    "reviewed_at": reviewed_at,
+                })
+                stats["lines_written"] += 1
+                used_here += 1
+        if used_here:
+            stats["sessions_used"] += 1
+
+    if not records:
+        warn("no corrected lines found — run `ocr --correct` and save first")
+        return 1
+
+    # Drop crops left over from an earlier export (e.g. a line was emptied).
+    expected = {(dest / r["crop"]).resolve() for r in records}
+    crops_dir = dest / "crops"
+    if crops_dir.is_dir():
+        for p in crops_dir.rglob("*"):
+            if p.is_file() and p.resolve() not in expected:
+                try:
+                    p.unlink()
+                    stats["stale_crops_removed"] += 1
+                except OSError:
+                    pass
+        for d in sorted((p for p in crops_dir.rglob("*") if p.is_dir()),
+                        key=lambda p: len(p.parts), reverse=True):
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+
+    rec_gt = "".join(f"{r['crop']}\t{r['text']}\n" for r in records)
+    labels = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
+    summary = {
+        "generator": "ocr-dataset",
+        "created_at": max((r.get("reviewed_at") or "" for r in records),
+                          default="") or None,
+        "crops_dir": "crops",
+        "count": len(records),
+        "sessions": sorted({r["session"] for r in records}),
+        "scale": scale,
+        "pad": pad,
+        "border": border,
+        "stats": stats,
+    }
+
+    atomic_write(dest / "rec_gt.txt", rec_gt.encode("utf-8"))
+    atomic_write(dest / "labels.jsonl", labels.encode("utf-8"))
+    atomic_write(dest / "dataset.json",
+                 (json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+                 .encode("utf-8"))
+
+    print(f"{len(records)} lines from {stats['sessions_used']} session(s) "
+          f"-> {dest}")
+    print(f"  rec_gt.txt, labels.jsonl, dataset.json")
+    if stats["duplicates"]:
+        print(f"  duplicates skipped: {stats['duplicates']}")
+    if stats["empty_skipped"]:
+        print(f"  empty lines skipped: {stats['empty_skipped']}")
+    if stats["sessions_skipped_unreviewed"]:
+        print(f"  unreviewed sessions skipped: "
+              f"{stats['sessions_skipped_unreviewed']} "
+              f"(use --include-unreviewed to override)")
+    if stats["pages_skipped_unsaved"]:
+        print(f"  unsaved pages skipped: {stats['pages_skipped_unsaved']}")
+    if stats["bad_json"] or stats["missing_images"]:
+        print(f"  warnings: {stats['bad_json']} bad json, "
+              f"{stats['missing_images']} missing images")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="ocr-dataset",
+        description="Build a line-crop OCR dataset from correction sessions.")
+    sub = ap.add_subparsers(dest="command", required=True)
+    ex = sub.add_parser("export", help="export all sessions to a dataset dir")
+    ex.add_argument("dest", metavar="DIR")
+    ex.add_argument("--sessions", metavar="DIR", default=str(SESSIONS_DEFAULT),
+                    help=f"correction sessions root (default: {SESSIONS_DEFAULT})")
+    ex.add_argument("--scale", type=float, default=2.0, metavar="X",
+                    help="crop upscale factor (default: 2)")
+    ex.add_argument("--pad", type=float, default=0.2, metavar="F",
+                    help="padding as a fraction of line height (default: 0.2)")
+    ex.add_argument("--border", type=int, default=6, metavar="PX",
+                    help="white border in px before upscaling (default: 6)")
+    ex.add_argument("--include-unreviewed", action="store_true",
+                    help="also export sessions/pages that were never saved "
+                         "(dangerous: includes raw OCR seeds)")
+    args = ap.parse_args(argv)
+
+    if args.command == "export":
+        return export(Path(args.dest).expanduser(),
+                      Path(args.sessions).expanduser(),
+                      args.scale, args.pad, args.border,
+                      args.include_unreviewed)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

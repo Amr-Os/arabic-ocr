@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# ocr-gui — OCR image(s) from the file manager:
+#   runs `ocr`, copies the extracted text to the clipboard,
+#   then shows a confirmation dialog: تم استخراج النص
+#
+# Usage: ocr-gui IMAGE [IMAGE...]
+#        ocr-gui --correct IMAGE [IMAGE...]   # X-AnyLabeling correction loop
+
+set -u
+
+export LC_ALL="${LC_ALL:-C.UTF-8}"
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+OCR_BIN="${OCR_BIN:-$HERE/ocr}"
+if [ ! -x "$OCR_BIN" ]; then
+    OCR_BIN=ocr
+fi
+
+MODE="ocr"
+if [ "${1:-}" = "--correct" ]; then
+    MODE="correct"
+    shift
+fi
+
+if [ "$MODE" = "correct" ]; then
+    TITLE="OCR + تصحيح"
+    WAIT_TEXT="صحّح النص في X-AnyLabeling، احفظ بـ Ctrl+S ثم أغلق النافذة"
+    DONE_TEXT="تم استخراج النص بعد التصحيح"
+else
+    TITLE="OCR"
+    WAIT_TEXT="جاري استخراج النص…"
+    DONE_TEXT="تم استخراج النص"
+fi
+
+STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ocr"
+mkdir -p "$STATE_DIR"
+ERRLOG="$STATE_DIR/last-error.log"
+: > "$ERRLOG"
+
+if [ "$#" -eq 0 ]; then
+    zenity --error --title="$TITLE" --width=320 \
+        --text="لم يتم تحديد أي صورة." 2>/dev/null
+    exit 2
+fi
+
+# Reject missing files early (Nautilus passes real paths)
+for f in "$@"; do
+    if [ ! -f "$f" ]; then
+        zenity --error --title="$TITLE" --width=320 \
+            --text="الملف غير موجود:\n$f" 2>/dev/null
+        exit 2
+    fi
+done
+
+# Pulsing progress dialog while the model loads / the GUI runs
+(
+    while true; do
+        printf '# %s\n' "$WAIT_TEXT"
+        sleep 1
+    done
+) | zenity --progress --pulsate --no-cancel --auto-close \
+      --title="$TITLE" --text="$WAIT_TEXT" 2>/dev/null &
+ZPID=$!
+
+if [ "$MODE" = "correct" ]; then
+    text=$("$OCR_BIN" --correct "$@" 2>"$ERRLOG")
+else
+    text=$("$OCR_BIN" "$@" 2>"$ERRLOG")
+fi
+RC=$?
+
+# Close the progress dialog (and its feeder) immediately
+kill "$ZPID" 2>/dev/null
+wait "$ZPID" 2>/dev/null
+
+if [ "$RC" -ne 0 ]; then
+    if [ "$MODE" = "correct" ]; then
+        MSG="فشل فتح جلسة التصحيح."
+    else
+        MSG="فشل استخراج النص."
+    fi
+    zenity --error --title="$TITLE" --width=420 \
+        --text="$MSG\nالتفاصيل في:\n$ERRLOG" 2>/dev/null
+    exit 1
+fi
+
+# Trim: fail politely when nothing was recognised / saved
+trimmed=$(printf '%s' "$text" | tr -d '[:space:]')
+if [ -z "$trimmed" ]; then
+    if [ "$MODE" = "correct" ]; then
+        MSG="لم يتم حفظ أي نص. تذكر الحفظ بـ Ctrl+S قبل إغلاق X-AnyLabeling."
+    else
+        MSG="لم يتم العثور على نص في الصورة."
+    fi
+    zenity --warning --title="$TITLE" --width=420 \
+        --text="$MSG" 2>/dev/null
+    exit 1
+fi
+
+copy_clipboard() {
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1; then
+        wl-copy
+    elif [ -n "${DISPLAY:-}" ] && command -v xclip >/dev/null 2>&1; then
+        xclip -selection clipboard -in
+    elif [ -n "${DISPLAY:-}" ] && command -v xsel >/dev/null 2>&1; then
+        xsel --clipboard --input
+    elif command -v wl-copy >/dev/null 2>&1; then
+        wl-copy
+    else
+        return 1
+    fi
+}
+
+# Copy to the clipboard and confirm
+if ! printf '%s' "$text" | copy_clipboard; then
+    zenity --error --title="$TITLE" --width=420 \
+        --text="تعذر النسخ إلى الحافظة.\nثبّت wl-clipboard أو xclip." 2>/dev/null
+    exit 1
+fi
+
+zenity --info --title="$TITLE" --width=300 \
+    --text="$DONE_TEXT" 2>/dev/null
+exit 0

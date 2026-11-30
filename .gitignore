@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.direnv/
+result
+result-*
+
+# large model files are never committed
+*.gguf
+*.onnx
+*.safetensors
+
+# local test material and generated datasets
+1.jpg
+2.jpg
+3_english.png
+scan_test.pdf
+datasets/
+crops/
+corrected.txt
+graphify-out/
+
+*.log
