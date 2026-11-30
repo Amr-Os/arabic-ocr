@@ -34,3 +34,14 @@ jobs:
           ocr --fast --no-clip /tmp/hello.png | tee /tmp/out.txt
           grep -qi "hello" /tmp/out.txt
           ocr --xal-status
+
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: Evaluate and build the flake
+        run: |
+          nix flake show --all-systems
+          out=$(nix build .#ocr --no-link --print-out-paths)
+          "$out/bin/ocr" --help >/dev/null
