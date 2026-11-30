@@ -891,6 +891,9 @@ def run_correction(images: list[Path], args) -> int:
     if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
         die("no graphical session (DISPLAY/WAYLAND_DISPLAY not set)")
 
+    xal_env = dict(os.environ)
+    xal_env["OCR_XAL_DIR"] = str(XAL_DIR)
+
     session = CORRECT_DIR / (time.strftime("%Y%m%d-%H%M%S") + "-"
                              + _correction_slug(images[0].stem))
     work = session / "work"
@@ -954,7 +957,7 @@ def run_correction(images: list[Path], args) -> int:
         proc = subprocess.run(
             [str(python), lines_bin, str(img_path), "--json", str(helper_json),
              "--crops", str(crop_dir)],
-            capture_output=True, text=True, errors="replace")
+            capture_output=True, text=True, errors="replace", env=xal_env)
         if proc.returncode != 0:
             die(f"line detection failed for {rec['image']}: "
                 f"{(proc.stderr or '').strip()}")
@@ -1018,7 +1021,8 @@ def run_correction(images: list[Path], args) -> int:
 
     log("opening X-AnyLabeling — fix the text in each box, save (Ctrl+S), "
         "then quit")
-    rc = subprocess.run([str(XAL_LAUNCHER), "--filename", str(work)]).returncode
+    rc = subprocess.run([str(XAL_LAUNCHER), "--filename", str(work)],
+                        env=xal_env).returncode
     if rc != 0:
         log(f"  warning: X-AnyLabeling exited with status {rc}")
 
