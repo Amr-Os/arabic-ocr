@@ -115,7 +115,7 @@ if [ "${#missing[@]}" -gt 0 ]; then
                 say "            wl-clipboard zenity"
                 ;;
             *nixos*)
-                say "NixOS: add python3 tesseract poppler_utils wl-clipboard zenity"
+                say "NixOS: add python3 tesseract poppler-utils wl-clipboard zenity"
                 say "        to environment.systemPackages, or use: nix develop"
                 ;;
         esac

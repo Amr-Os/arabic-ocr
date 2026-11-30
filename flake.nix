@@ -14,7 +14,7 @@
           runtimeDeps = with pkgs; [
             python3
             tesseract
-            poppler_utils
+            poppler-utils
             wl-clipboard
             xclip
             zenity
@@ -68,7 +68,7 @@
           packages = with pkgs; [
             python3
             tesseract
-            poppler_utils
+            poppler-utils
             wl-clipboard
             zenity
             llama-cpp
